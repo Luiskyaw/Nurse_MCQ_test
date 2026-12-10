@@ -1,0 +1,469 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: exams
+// Document ID: current (singleton document; all other IDs denied)
+// Fields:
+//   - status: string (required, enum: 'draft' | 'waiting' | 'active' | 'ended')
+//   - updatedAt: timestamp (required)
+//   - title: string (optional, max 200 chars)
+//   - durationMinutes: number (optional, 1..600)
+//   - shuffleQuestions: bool (optional)
+//   - shuffleOptions: bool (optional)
+//   - singleQuestionMode: bool (optional)
+//   - startedAt: timestamp | null (optional)
+//   - endsAt: timestamp | null (optional)
+//   - questionCount: int (optional, 0..200)
+//   - mcqCount: int (optional, 0..200)
+//   - essayCount: int (optional, 0..200)
+//   - totalPoints: number (optional, 0..10000)
+//   - roster: list (optional, max 500 entries of { id, name })
+//
+// Collection: exam_public
+// Document ID: paper (singleton document; all other IDs denied)
+// Fields:
+//   - questions: list (required, max 200 items; strictly NO answers/keywords)
+//   - updatedAt: timestamp (required)
+//
+// Collection: exam_secret
+// Document ID: answer_key (singleton document; teacher ONLY)
+// Fields:
+//   - items: map (required, max 200 entries of answer keys & essay keywords)
+//   - updatedAt: timestamp (required)
+//
+// Collection: grades
+// Document ID: {studentId} (teacher ONLY; students NEVER read or write)
+// Fields:
+//   - studentId: string (required, matches doc ID, 1..50 chars)
+//   - studentName: string (required, max 100 chars)
+//   - mcqScore: number (required, >= 0)
+//   - mcqMax: number (required, >= 0)
+//   - mcqCorrectCount: int (required, >= 0)
+//   - mcqTotalCount: int (required, >= 0)
+//   - essayAutoScore: number (required, >= 0)
+//   - essayScore: number (required, >= 0)
+//   - essayMax: number (required, >= 0)
+//   - totalScore: number (required, >= 0)
+//   - totalMax: number (required, >= 0)
+//   - breakdown: map (required, max 200 entries)
+//   - manualOverrides: map (required, max 200 entries)
+//   - gradedSubmissionMs: number (required, >= 0)
+//   - gradedAt: timestamp (required)
+//
+// Collection: submissions
+// Document ID: {studentId} (locked to one Firebase Auth UID per student)
+// Fields:
+//   - ownerUid: string (required, immutable, matches student request.auth.uid)
+//   - studentId: string (required, immutable, matches doc ID, 1..50 chars)
+//   - studentName: string (required, immutable, 1..100 chars)
+//   - status: string (required, enum: 'waiting' | 'in_progress' | 'submitted')
+//   - joinedAt: timestamp (required, immutable, == request.time on create)
+//   - lastSavedAt: timestamp (required, == request.time when created/updated)
+//   - answers: map (required, max 100 entries)
+//   - blurCount: int (required, 0..1000, monotonically non-decreasing)
+//   - blurTotalSeconds: int (required, 0..86400, monotonically non-decreasing)
+//   - blurEvents: list (required, max 50 items, size non-decreasing)
+//   - submittedAt: timestamp | null (required; null unless status == 'submitted')
+//   - autoSubmitted: bool (required)
+//   - autoSubmitReason: string (required, max 200 chars)
+//   - startedExamAt: timestamp (optional, immutable once set)
+//   - lastBlurAt: timestamp (optional)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions: Authentication & Role Authority
+    // ===============================================================
+
+    // Any authenticated user (includes Firebase Anonymous Auth for students)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSignedIn() {
+      return isAuthenticated();
+    }
+
+    // Teacher role: MUST be signed in via Google (non-anonymous), have a
+    // verified email, and match the allowlist below.
+    // IMPORTANT: Keep this email list synchronized with ALLOWED_TEACHER_EMAILS
+    // in js/firebase-config.js (all lowercase).
+    function isTeacher() {
+      return isSignedIn() &&
+        request.auth.token.firebase.sign_in_provider != 'anonymous' &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() in [
+          // 老師 Google 信箱（小寫，須與 js/firebase-config.js 的 ALLOWED_TEACHER_EMAILS 一致）
+          'luiskyaw@gmail.com'
+        ];
+    }
+
+    // Ownership helpers for student-owned submission documents
+    function isOwner(ownerUid) {
+      return isSignedIn() && request.auth.uid == ownerUid;
+    }
+
+    function isDocOwner() {
+      return resource != null &&
+        isOwner(resource.data.ownerUid);
+    }
+
+    function uidUnchanged() {
+      return request.resource.data.ownerUid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return request.resource.data.ownerUid == resource.data.ownerUid;
+    }
+
+    // ===============================================================
+    // Helper Functions: Schema & Field Integrity
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isFieldChanged(field) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny([field]);
+    }
+
+    // Current exam state lookup helpers
+    function currentExamExists() {
+      return exists(/databases/$(database)/documents/exams/current);
+    }
+
+    function currentExamStatus() {
+      return get(/databases/$(database)/documents/exams/current).data.status;
+    }
+
+    function isCurrentExamStatus(statusValue) {
+      return currentExamExists() && currentExamStatus() == statusValue;
+    }
+
+    function isCurrentExamStatusIn(statuses) {
+      return currentExamExists() && currentExamStatus() in statuses;
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidExamDoc(data) {
+      return hasOnlyAllowedFields([
+          'title',
+          'durationMinutes',
+          'status',
+          'shuffleQuestions',
+          'shuffleOptions',
+          'singleQuestionMode',
+          'startedAt',
+          'endsAt',
+          'questionCount',
+          'mcqCount',
+          'essayCount',
+          'totalPoints',
+          'roster',
+          'updatedAt'
+        ]) &&
+        hasRequiredFields(['status', 'updatedAt']) &&
+        data.status in ['draft', 'waiting', 'active', 'ended'] &&
+        data.updatedAt is timestamp &&
+        (!('title' in data) || (data.title is string && data.title.size() <= 200)) &&
+        (!('durationMinutes' in data) || (data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 600)) &&
+        (!('shuffleQuestions' in data) || data.shuffleQuestions is bool) &&
+        (!('shuffleOptions' in data) || data.shuffleOptions is bool) &&
+        (!('singleQuestionMode' in data) || data.singleQuestionMode is bool) &&
+        (!('startedAt' in data) || data.startedAt == null || data.startedAt is timestamp) &&
+        (!('endsAt' in data) || data.endsAt == null || data.endsAt is timestamp) &&
+        (!('questionCount' in data) || (data.questionCount is int && data.questionCount >= 0 && data.questionCount <= 200)) &&
+        (!('mcqCount' in data) || (data.mcqCount is int && data.mcqCount >= 0 && data.mcqCount <= 200)) &&
+        (!('essayCount' in data) || (data.essayCount is int && data.essayCount >= 0 && data.essayCount <= 200)) &&
+        (!('totalPoints' in data) || (data.totalPoints is number && data.totalPoints >= 0 && data.totalPoints <= 10000)) &&
+        (!('roster' in data) || (data.roster is list && data.roster.size() <= 500));
+    }
+
+    function isValidPublicPaper(data) {
+      return hasOnlyAllowedFields(['questions', 'updatedAt']) &&
+        hasRequiredFields(['questions', 'updatedAt']) &&
+        data.questions is list &&
+        data.questions.size() <= 200 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAnswerKey(data) {
+      return hasOnlyAllowedFields(['items', 'updatedAt']) &&
+        hasRequiredFields(['items', 'updatedAt']) &&
+        data.items is map &&
+        data.items.size() <= 200 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGrade(data, studentId) {
+      return hasOnlyAllowedFields([
+          'studentId',
+          'studentName',
+          'mcqScore',
+          'mcqMax',
+          'mcqCorrectCount',
+          'mcqTotalCount',
+          'essayAutoScore',
+          'essayScore',
+          'essayMax',
+          'totalScore',
+          'totalMax',
+          'breakdown',
+          'manualOverrides',
+          'gradedSubmissionMs',
+          'gradedAt'
+        ]) &&
+        hasRequiredFields([
+          'studentId',
+          'studentName',
+          'mcqScore',
+          'mcqMax',
+          'mcqCorrectCount',
+          'mcqTotalCount',
+          'essayAutoScore',
+          'essayScore',
+          'essayMax',
+          'totalScore',
+          'totalMax',
+          'breakdown',
+          'manualOverrides',
+          'gradedSubmissionMs',
+          'gradedAt'
+        ]) &&
+        data.studentId is string &&
+        data.studentId == studentId &&
+        data.studentId.size() >= 1 &&
+        data.studentId.size() <= 50 &&
+        data.studentName is string &&
+        data.studentName.size() <= 100 &&
+        data.mcqScore is number && data.mcqScore >= 0 &&
+        data.mcqMax is number && data.mcqMax >= 0 &&
+        data.mcqCorrectCount is int && data.mcqCorrectCount >= 0 &&
+        data.mcqTotalCount is int && data.mcqTotalCount >= 0 &&
+        data.essayAutoScore is number && data.essayAutoScore >= 0 &&
+        data.essayScore is number && data.essayScore >= 0 &&
+        data.essayMax is number && data.essayMax >= 0 &&
+        data.totalScore is number && data.totalScore >= 0 &&
+        data.totalMax is number && data.totalMax >= 0 &&
+        data.breakdown is map && data.breakdown.size() <= 200 &&
+        data.manualOverrides is map && data.manualOverrides.size() <= 200 &&
+        data.gradedSubmissionMs is number && data.gradedSubmissionMs >= 0 &&
+        data.gradedAt is timestamp;
+    }
+
+    function isValidSubmission(data, studentId) {
+      return hasOnlyAllowedFields([
+          'ownerUid',
+          'studentId',
+          'studentName',
+          'status',
+          'joinedAt',
+          'lastSavedAt',
+          'answers',
+          'blurCount',
+          'blurTotalSeconds',
+          'blurEvents',
+          'submittedAt',
+          'autoSubmitted',
+          'autoSubmitReason',
+          'startedExamAt',
+          'lastBlurAt'
+        ]) &&
+        hasRequiredFields([
+          'ownerUid',
+          'studentId',
+          'studentName',
+          'status',
+          'joinedAt',
+          'lastSavedAt',
+          'answers',
+          'blurCount',
+          'blurTotalSeconds',
+          'blurEvents',
+          'submittedAt',
+          'autoSubmitted',
+          'autoSubmitReason'
+        ]) &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        data.studentId is string &&
+        data.studentId == studentId &&
+        data.studentId.size() >= 1 &&
+        data.studentId.size() <= 50 &&
+        data.studentName is string &&
+        data.studentName.size() >= 1 &&
+        data.studentName.size() <= 100 &&
+        data.status in ['waiting', 'in_progress', 'submitted'] &&
+        data.joinedAt is timestamp &&
+        data.lastSavedAt is timestamp &&
+        data.answers is map &&
+        data.answers.size() <= 100 &&
+        data.blurCount is int &&
+        data.blurCount >= 0 &&
+        data.blurCount <= 1000 &&
+        data.blurTotalSeconds is int &&
+        data.blurTotalSeconds >= 0 &&
+        data.blurTotalSeconds <= 86400 &&
+        data.blurEvents is list &&
+        data.blurEvents.size() <= 50 &&
+        (
+          (data.status == 'submitted' && data.submittedAt is timestamp) ||
+          (data.status != 'submitted' && data.submittedAt == null)
+        ) &&
+        data.autoSubmitted is bool &&
+        data.autoSubmitReason is string &&
+        data.autoSubmitReason.size() <= 200 &&
+        (!('startedExamAt' in data) || data.startedExamAt is timestamp) &&
+        (!('lastBlurAt' in data) || data.lastBlurAt is timestamp);
+    }
+
+    function isValidStudentSubmissionCreate(data, studentId) {
+      return isSignedIn() &&
+        isCurrentExamStatusIn(['waiting', 'active']) &&
+        uidUnchanged() &&
+        hasOnlyAllowedFields([
+          'ownerUid',
+          'studentId',
+          'studentName',
+          'status',
+          'joinedAt',
+          'lastSavedAt',
+          'answers',
+          'blurCount',
+          'blurTotalSeconds',
+          'blurEvents',
+          'submittedAt',
+          'autoSubmitted',
+          'autoSubmitReason'
+        ]) &&
+        isValidSubmission(data, studentId) &&
+        data.status in ['waiting', 'in_progress'] &&
+        data.joinedAt == request.time &&
+        data.lastSavedAt == request.time &&
+        data.answers.size() == 0 &&
+        data.blurCount == 0 &&
+        data.blurTotalSeconds == 0 &&
+        data.blurEvents.size() == 0 &&
+        data.submittedAt == null &&
+        data.autoSubmitted == false &&
+        data.autoSubmitReason == '';
+    }
+
+    function isValidStudentStatusTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      return (prev == 'waiting' && next in ['waiting', 'in_progress', 'submitted']) ||
+        (prev == 'in_progress' && next in ['in_progress', 'submitted']);
+    }
+
+    function isValidStudentSubmissionUpdate(data, studentId) {
+      return isDocOwner() &&
+        resource.data.status != 'submitted' &&
+        (
+          isCurrentExamStatusIn(['waiting', 'active']) ||
+          (isCurrentExamStatus('ended') && data.status == 'submitted')
+        ) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['ownerUid', 'studentId', 'studentName', 'joinedAt']) &&
+        isValidSubmission(data, studentId) &&
+        isValidStudentStatusTransition() &&
+        // Anti-cheat monotonicity: students can never reduce recorded blur metrics
+        data.blurCount >= resource.data.blurCount &&
+        data.blurTotalSeconds >= resource.data.blurTotalSeconds &&
+        data.blurEvents.size() >= resource.data.blurEvents.size() &&
+        // Server timestamp integrity on modified/added timestamp fields
+        (!isFieldChanged('lastSavedAt') || data.lastSavedAt == request.time) &&
+        (!isFieldChanged('lastBlurAt') || ('lastBlurAt' in data && data.lastBlurAt == request.time)) &&
+        (!isFieldChanged('submittedAt') || data.submittedAt == request.time) &&
+        // startedExamAt can only be written once (using serverTimestamp) and never altered
+        (
+          !('startedExamAt' in resource.data)
+            ? (!('startedExamAt' in data) || data.startedExamAt == request.time)
+            : ('startedExamAt' in data && data.startedExamAt == resource.data.startedExamAt)
+        );
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Exam metadata & live status (singleton: /exams/current)
+    match /exams/current {
+      allow get: if isSignedIn();
+      allow list: if isTeacher();
+      allow create, update: if isTeacher() && isValidExamDoc(request.resource.data);
+      allow delete: if isTeacher();
+    }
+
+    // 2. Public exam questions (singleton: /exam_public/paper)
+    // CRITICAL: Students can ONLY read questions while exams/current.status == 'active'.
+    match /exam_public/paper {
+      allow get: if isTeacher() || (isSignedIn() && isCurrentExamStatus('active'));
+      allow list: if isTeacher();
+      allow create, update: if isTeacher() && isValidPublicPaper(request.resource.data);
+      allow delete: if isTeacher();
+    }
+
+    // 3. Secret answer key & essay grading keywords (Teacher ONLY)
+    // All other docs under /exam_secret are denied by the root default-deny rule.
+    match /exam_secret/answer_key {
+      allow read: if isTeacher();
+      allow create, update: if isTeacher() && isValidAnswerKey(request.resource.data);
+      allow delete: if isTeacher();
+    }
+
+    // 4. Student grades & manual overrides (Teacher ONLY — students NEVER read scores)
+    match /grades/{studentId} {
+      allow read: if isTeacher();
+      allow create, update: if isTeacher() && isValidGrade(request.resource.data, studentId);
+      allow delete: if isTeacher();
+    }
+
+    // 5. Student exam submissions (device-locked via ownerUid)
+    match /submissions/{studentId} {
+      // Teachers can read/list all submissions; students can ONLY get their own doc (no list).
+      allow get: if isTeacher() || isDocOwner();
+      allow list: if isTeacher();
+
+      // Students can create once per unclaimed studentId while exam is waiting/active.
+      allow create: if (isTeacher() && isValidSubmission(request.resource.data, studentId)) ||
+        isValidStudentSubmissionCreate(request.resource.data, studentId);
+
+      // Students can update only their own unsubmitted doc with monotonic anti-cheat fields.
+      allow update: if (isTeacher() && isValidSubmission(request.resource.data, studentId)) ||
+        isValidStudentSubmissionUpdate(request.resource.data, studentId);
+
+      // Only teachers can delete submissions (to unlock a device or reset the exam).
+      allow delete: if isTeacher();
+    }
+
+    // ===============================================================
+    // Default Deny: Explicitly block all other collections/documents
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
