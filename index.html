@@ -106,10 +106,14 @@
 
       <!-- 作答進度與題號快速導覽 -->
       <div class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <div class="exam-status-strip">
           <div>
             <strong>作答進度：</strong>
             <span id="progress-text">0 / 0 題已填答</span>
+          </div>
+          <div id="inline-timer-pill" class="inline-timer-pill">
+            <span>⏱ 剩餘時間</span>
+            <strong id="inline-timer-display">--:--</strong>
           </div>
           <span class="badge badge-neutral" id="autosave-status">自動暫存就緒</span>
         </div>
@@ -127,10 +131,11 @@
 
       <!-- 交卷區塊 -->
       <div class="card" style="text-align: center;">
+        <div id="submit-error" class="alert alert-danger hidden" style="text-align: left;"></div>
         <p class="card-subtitle" style="margin-bottom: 14px;">
           請確認所有選擇題與問答題皆已完成，交卷後將無法修改。
         </p>
-        <button type="button" id="btn-submit-exam" class="btn btn-success btn-lg btn-block">
+        <button type="button" id="btn-submit-exam" class="btn btn-success btn-lg btn-block" style="touch-action: manipulation;">
           確認交卷
         </button>
       </div>

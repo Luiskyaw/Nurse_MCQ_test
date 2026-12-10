@@ -40,6 +40,9 @@ const els = {
   timerContainer: document.getElementById("timer-container"),
   timerPill: document.getElementById("timer-pill"),
   timerDisplay: document.getElementById("timer-display"),
+  inlineTimerPill: document.getElementById("inline-timer-pill"),
+  inlineTimerDisplay: document.getElementById("inline-timer-display"),
+  submitError: document.getElementById("submit-error"),
   loadingStatus: document.getElementById("loading-status"),
   notOpenTitle: document.getElementById("not-open-title"),
   notOpenDesc: document.getElementById("not-open-desc"),
@@ -86,11 +89,15 @@ const state = {
   answers: {},
   currentQuestionIndex: 0,
   paperLoaded: false,
+  isLoadingPaper: false,
   isSubmitting: false,
   timerInterval: null,
   saveTimeout: null,
   antiCheatAttached: false,
   awayStartedAt: null,
+  leaveDebounceTimer: null,
+  hasLoggedCurrentLeave: false,
+  clockOffsetMs: 0,
   blurCount: 0,
   blurTotalSeconds: 0,
   blurEvents: [],
@@ -167,40 +174,96 @@ function attachAntiCheatListeners() {
     }
   });
 
-  // 監聽頁面隱藏與視窗失焦（防抖合併同一次離開）
-  const handleLeave = () => {
+  // 監聽頁面隱藏與視窗失焦（離開當下立即上報後台，回來時補記秒數）
+  const commitLeaveToCloud = async () => {
+    if (!isActivelyTakingExam() || state.hasLoggedCurrentLeave) return;
+    state.hasLoggedCurrentLeave = true;
+    state.blurCount = Math.trunc(state.blurCount) + 1;
+    const eventEntry = {
+      at: new Date().toISOString(),
+      seconds: 0,
+      ongoing: true
+    };
+    state.blurEvents = [...state.blurEvents, eventEntry].slice(-50);
+    updateBlurBannerUI();
+
+    if (state.studentId && state.db) {
+      try {
+        const subRef = doc(state.db, COLLECTIONS.SUBMISSIONS, state.studentId);
+        await updateDoc(subRef, {
+          blurCount: Math.trunc(state.blurCount),
+          blurTotalSeconds: Math.trunc(state.blurTotalSeconds),
+          blurEvents: state.blurEvents,
+          lastBlurAt: serverTimestamp()
+        });
+      } catch (err) {
+        console.warn("無法即時寫入離頁事件：", err);
+      }
+    }
+  };
+
+  const handleLeave = (immediate = false) => {
     if (!isActivelyTakingExam()) return;
     if (state.awayStartedAt === null) {
       state.awayStartedAt = Date.now();
     }
+    if (state.hasLoggedCurrentLeave) return;
+
+    if (immediate) {
+      if (state.leaveDebounceTimer) {
+        clearTimeout(state.leaveDebounceTimer);
+        state.leaveDebounceTimer = null;
+      }
+      commitLeaveToCloud();
+    } else if (!state.leaveDebounceTimer) {
+      // 350ms 防抖：過濾手機鍵盤切換或極短焦點閃爍，真正切出畫面立即通報
+      state.leaveDebounceTimer = setTimeout(() => {
+        state.leaveDebounceTimer = null;
+        if (state.awayStartedAt !== null && isActivelyTakingExam()) {
+          commitLeaveToCloud();
+        }
+      }, 350);
+    }
   };
 
   const handleReturn = () => {
+    if (state.leaveDebounceTimer) {
+      clearTimeout(state.leaveDebounceTimer);
+      state.leaveDebounceTimer = null;
+    }
     if (!isActivelyTakingExam()) {
       state.awayStartedAt = null;
+      state.hasLoggedCurrentLeave = false;
       return;
     }
     if (state.awayStartedAt === null) return;
+
     const elapsedMs = Date.now() - state.awayStartedAt;
+    const alreadyLogged = state.hasLoggedCurrentLeave;
     state.awayStartedAt = null;
+    state.hasLoggedCurrentLeave = false;
 
-    // 過濾極短暫 (< 600ms) 的系統焦點閃爍（如手機鍵盤切換）
-    if (elapsedMs < 600) return;
+    // 未達防抖門檻且尚未記錄，視為誤觸焦點閃爍
+    if (!alreadyLogged && elapsedMs < 500) return;
 
-    const seconds = Math.max(1, Math.round(elapsedMs / 1000));
-    recordBlurIncident(seconds);
+    const seconds = Math.trunc(Math.max(1, Math.round(elapsedMs / 1000)));
+    finalizeBlurReturn(seconds, alreadyLogged);
   };
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      handleLeave();
+      handleLeave(true);
     } else {
       handleReturn();
     }
   });
 
+  window.addEventListener("pagehide", () => {
+    handleLeave(true);
+  });
+
   window.addEventListener("blur", () => {
-    handleLeave();
+    handleLeave(false);
   });
 
   window.addEventListener("focus", () => {
@@ -218,15 +281,25 @@ function isActivelyTakingExam() {
   );
 }
 
-async function recordBlurIncident(seconds) {
-  state.blurCount += 1;
-  state.blurTotalSeconds += seconds;
-  const eventEntry = {
-    at: new Date().toISOString(),
-    seconds
-  };
-  state.blurEvents = [...state.blurEvents, eventEntry].slice(-50);
+async function finalizeBlurReturn(seconds, alreadyCounted) {
+  if (!alreadyCounted) {
+    state.blurCount = Math.trunc(state.blurCount) + 1;
+    state.blurEvents = [
+      ...state.blurEvents,
+      { at: new Date().toISOString(), seconds, ongoing: false }
+    ].slice(-50);
+  } else if (state.blurEvents.length > 0) {
+    const updated = [...state.blurEvents];
+    const lastIdx = updated.length - 1;
+    updated[lastIdx] = {
+      ...updated[lastIdx],
+      seconds,
+      ongoing: false
+    };
+    state.blurEvents = updated;
+  }
 
+  state.blurTotalSeconds = Math.trunc(state.blurTotalSeconds) + Math.trunc(seconds);
   updateBlurBannerUI();
 
   els.blurWarningMessage.innerHTML =
@@ -235,18 +308,17 @@ async function recordBlurIncident(seconds) {
     `紀錄已即時同步通報監考老師控制台，請留在考試頁面專心作答。`;
   els.modalBlurWarning.classList.remove("hidden");
 
-  // 立即上報至 Firestore
   if (state.studentId && state.db) {
     try {
       const subRef = doc(state.db, COLLECTIONS.SUBMISSIONS, state.studentId);
       await updateDoc(subRef, {
-        blurCount: state.blurCount,
-        blurTotalSeconds: state.blurTotalSeconds,
+        blurCount: Math.trunc(state.blurCount),
+        blurTotalSeconds: Math.trunc(state.blurTotalSeconds),
         blurEvents: state.blurEvents,
         lastBlurAt: serverTimestamp()
       });
     } catch (err) {
-      console.warn("無法寫入離頁紀錄：", err);
+      console.warn("無法更新離頁秒數紀錄：", err);
     }
   }
 }
@@ -262,21 +334,45 @@ function updateBlurBannerUI() {
 }
 
 // =========================================================
-// 倒數計時器
+// 倒數計時器（雙位置同步顯示＋防裝置時差＋備援計算）
 // =========================================================
+function getExamEndTimeMs() {
+  const exam = state.exam;
+  if (!exam) return null;
+  if (exam.endsAt) {
+    return typeof exam.endsAt.toMillis === "function" ? exam.endsAt.toMillis() : Number(exam.endsAt);
+  }
+  // 備援：若 endsAt 尚未同步，依 startedAt + durationMinutes 推算
+  const startRef = exam.startedAt || exam.updatedAt;
+  if (startRef) {
+    const startMs = typeof startRef.toMillis === "function" ? startRef.toMillis() : Number(startRef);
+    const durMin = Number(exam.durationMinutes || 50);
+    return startMs + durMin * 60 * 1000;
+  }
+  return null;
+}
+
+function updateTimerDisplays(text, isUrgent) {
+  els.timerDisplay.textContent = text;
+  els.timerPill.classList.toggle("timer-urgent", isUrgent);
+  if (els.inlineTimerDisplay) els.inlineTimerDisplay.textContent = text;
+  if (els.inlineTimerPill) els.inlineTimerPill.classList.toggle("timer-urgent", isUrgent);
+}
+
 function startCountdownTimer() {
-  stopCountdownTimer();
   const update = () => {
-    if (!state.exam?.endsAt || !isActivelyTakingExam()) return;
-    const endsAtMs =
-      typeof state.exam.endsAt.toMillis === "function"
-        ? state.exam.endsAt.toMillis()
-        : Number(state.exam.endsAt);
-    const remainingMs = endsAtMs - Date.now();
+    if (!isActivelyTakingExam()) return;
+    const endsAtMs = getExamEndTimeMs();
+    if (!endsAtMs || !Number.isFinite(endsAtMs)) {
+      updateTimerDisplays("計時同步中", false);
+      return;
+    }
+
+    const estimatedServerNow = Date.now() + state.clockOffsetMs;
+    const remainingMs = endsAtMs - estimatedServerNow;
 
     if (remainingMs <= 0) {
-      els.timerDisplay.textContent = "00:00";
-      els.timerPill.classList.add("timer-urgent");
+      updateTimerDisplays("00:00", true);
       stopCountdownTimer();
       submitExam(true, "考試時間已到，系統自動為您交卷。");
       return;
@@ -285,12 +381,14 @@ function startCountdownTimer() {
     const totalSec = Math.ceil(remainingMs / 1000);
     const mins = Math.floor(totalSec / 60);
     const secs = totalSec % 60;
-    els.timerDisplay.textContent = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-    els.timerPill.classList.toggle("timer-urgent", totalSec <= 300);
+    const formatted = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    updateTimerDisplays(formatted, totalSec <= 300);
   };
 
   update();
-  state.timerInterval = window.setInterval(update, 1000);
+  if (!state.timerInterval) {
+    state.timerInterval = window.setInterval(update, 1000);
+  }
 }
 
 function stopCountdownTimer() {
@@ -305,10 +403,14 @@ function stopCountdownTimer() {
 // =========================================================
 async function loadExamPaperAndStart() {
   if (state.paperLoaded && state.questions.length > 0) {
-    showView("exam");
+    if (views.exam.classList.contains("hidden")) {
+      showView("exam");
+    }
     startCountdownTimer();
     return;
   }
+  if (state.isLoadingPaper) return;
+  state.isLoadingPaper = true;
 
   try {
     const paperSnap = await getDoc(doc(state.db, ...COLLECTIONS.PUBLIC_PAPER_DOC));
@@ -367,12 +469,20 @@ async function loadExamPaperAndStart() {
     }
 
     state.paperLoaded = true;
+    state.isLoadingPaper = false;
+    state.isSubmitting = false;
+    els.btnSubmitExam.disabled = false;
+    els.btnSubmitExam.textContent = "確認交卷";
+    els.btnConfirmSubmit.disabled = false;
+    els.btnConfirmSubmit.textContent = "確定交卷";
+    hideSubmitError();
     renderExamUI();
     updateBlurBannerUI();
     attachAntiCheatListeners();
     showView("exam");
     startCountdownTimer();
   } catch (err) {
+    state.isLoadingPaper = false;
     console.error("讀取考卷失敗：", err);
     els.loadingStatus.textContent = `載入考卷失敗：${err.message}`;
     showView("loading");
@@ -529,7 +639,7 @@ function scheduleAutoSave() {
   els.autosaveStatus.className = "badge badge-warning";
 
   if (state.saveTimeout) clearTimeout(state.saveTimeout);
-  state.saveTimeout = setTimeout(flushSaveToFirestore, 900);
+  state.saveTimeout = setTimeout(flushSaveToFirestore, 400);
 }
 
 async function flushSaveToFirestore() {
@@ -554,29 +664,63 @@ async function flushSaveToFirestore() {
 // =========================================================
 // 交卷流程（絕不顯示分數）
 // =========================================================
+function showSubmitError(msg) {
+  if (els.submitError) {
+    els.submitError.textContent = msg;
+    els.submitError.classList.remove("hidden");
+    els.submitError.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
+function hideSubmitError() {
+  if (els.submitError) {
+    els.submitError.classList.add("hidden");
+  }
+}
+
 async function submitExam(isAuto = false, autoReason = "") {
   if (state.isSubmitting || state.submission?.status === "submitted") return;
   state.isSubmitting = true;
+  hideSubmitError();
   if (state.saveTimeout) clearTimeout(state.saveTimeout);
+  if (state.leaveDebounceTimer) clearTimeout(state.leaveDebounceTimer);
   stopCountdownTimer();
 
   els.btnSubmitExam.disabled = true;
+  els.btnSubmitExam.textContent = "⏳ 正在送出考卷中...";
   els.btnConfirmSubmit.disabled = true;
+  els.btnConfirmSubmit.textContent = "送出中...";
   els.modalSubmitConfirm.classList.add("hidden");
   els.modalBlurWarning.classList.add("hidden");
 
+  // 關閉未結案的 ongoing 離頁狀態
+  const cleanBlurEvents = state.blurEvents.map((ev) => ({
+    at: String(ev.at || new Date().toISOString()),
+    seconds: Math.trunc(Number(ev.seconds || 0)),
+    ongoing: false
+  }));
+
+  const payload = {
+    answers: state.answers || {},
+    status: "submitted",
+    submittedAt: serverTimestamp(),
+    autoSubmitted: Boolean(isAuto),
+    autoSubmitReason: String(autoReason || "").slice(0, 200),
+    blurCount: Math.trunc(Number(state.blurCount || 0)),
+    blurTotalSeconds: Math.trunc(Number(state.blurTotalSeconds || 0)),
+    blurEvents: cleanBlurEvents.slice(-50)
+  };
+
   try {
     const subRef = doc(state.db, COLLECTIONS.SUBMISSIONS, state.studentId);
-    await updateDoc(subRef, {
-      answers: state.answers,
-      status: "submitted",
-      submittedAt: serverTimestamp(),
-      autoSubmitted: Boolean(isAuto),
-      autoSubmitReason: autoReason || "",
-      blurCount: state.blurCount,
-      blurTotalSeconds: state.blurTotalSeconds,
-      blurEvents: state.blurEvents
-    });
+    try {
+      await updateDoc(subRef, payload);
+    } catch (firstErr) {
+      // 若遇到暫時性網路抖動，自動重試一次
+      console.warn("第一次交卷失敗，重試中：", firstErr);
+      await new Promise((r) => setTimeout(r, 800));
+      await updateDoc(subRef, payload);
+    }
 
     state.submission = {
       ...(state.submission || {}),
@@ -595,8 +739,11 @@ async function submitExam(isAuto = false, autoReason = "") {
     console.error("交卷失敗：", err);
     state.isSubmitting = false;
     els.btnSubmitExam.disabled = false;
+    els.btnSubmitExam.textContent = "確認交卷";
     els.btnConfirmSubmit.disabled = false;
-    alert(`交卷時發生連線錯誤，請再點一次「確認交卷」或通知監考老師。\n(${err.message})`);
+    els.btnConfirmSubmit.textContent = "確定交卷";
+    startCountdownTimer();
+    showSubmitError(`交卷失敗（${err.code || err.message}），請確認網路連線後再點一次「確認交卷」，或舉手通知監考老師。`);
   }
 }
 
@@ -620,6 +767,32 @@ function populateRosterDropdown(roster = []) {
   if (prevValue) els.studentSelect.value = prevValue;
 }
 
+function resetLocalStudentSession() {
+  stopCountdownTimer();
+  if (state.saveTimeout) clearTimeout(state.saveTimeout);
+  if (state.leaveDebounceTimer) clearTimeout(state.leaveDebounceTimer);
+  state.submission = null;
+  state.studentId = null;
+  state.studentName = null;
+  state.paperLoaded = false;
+  state.isLoadingPaper = false;
+  state.isSubmitting = false;
+  state.answers = {};
+  state.blurCount = 0;
+  state.blurTotalSeconds = 0;
+  state.blurEvents = [];
+  state.awayStartedAt = null;
+  state.hasLoggedCurrentLeave = false;
+  els.btnSubmitExam.disabled = false;
+  els.btnSubmitExam.textContent = "確認交卷";
+  els.btnConfirmSubmit.disabled = false;
+  els.btnConfirmSubmit.textContent = "確定交卷";
+  els.modalSubmitConfirm.classList.add("hidden");
+  els.modalBlurWarning.classList.add("hidden");
+  hideSubmitError();
+  localStorage.removeItem(STORAGE_KEY_STUDENT_ID);
+}
+
 function subscribeOwnSubmission(studentId) {
   if (state.subUnsubscribe) state.subUnsubscribe();
   const subRef = doc(state.db, COLLECTIONS.SUBMISSIONS, studentId);
@@ -627,12 +800,8 @@ function subscribeOwnSubmission(studentId) {
     subRef,
     (snap) => {
       if (!snap.exists()) {
-        // 老師若重設了該生紀錄，回到報到頁
-        state.submission = null;
-        state.studentId = null;
-        state.studentName = null;
-        state.paperLoaded = false;
-        localStorage.removeItem(STORAGE_KEY_STUDENT_ID);
+        // 老師若重設了該生紀錄，完整清空本機狀態並回到報到頁
+        resetLocalStudentSession();
         evaluateCurrentScreen();
         return;
       }
@@ -641,9 +810,28 @@ function subscribeOwnSubmission(studentId) {
       state.submission = data;
       state.studentId = data.studentId;
       state.studentName = data.studentName;
-      state.blurCount = Math.max(state.blurCount, Number(data.blurCount || 0));
-      state.blurTotalSeconds = Math.max(state.blurTotalSeconds, Number(data.blurTotalSeconds || 0));
-      if (Array.isArray(data.blurEvents) && data.blurEvents.length > state.blurEvents.length) {
+
+      // 利用伺服器時間戳自動校正本機與伺服器時差（避免手機時鐘快慢造成倒數錯誤）
+      const serverTs = data.lastSavedAt || data.joinedAt;
+      if (serverTs && typeof serverTs.toMillis === "function" && !snap.metadata?.hasPendingWrites) {
+        const diff = serverTs.toMillis() - Date.now();
+        // 僅在誤差超過 5 秒且小於 24 小時時校正
+        if (Math.abs(diff) > 5000 && Math.abs(diff) < 86400000) {
+          state.clockOffsetMs = diff;
+        }
+      }
+
+      if (Number(data.blurCount || 0) > state.blurCount) {
+        state.blurCount = Math.trunc(Number(data.blurCount || 0));
+      }
+      if (Number(data.blurTotalSeconds || 0) > state.blurTotalSeconds) {
+        state.blurTotalSeconds = Math.trunc(Number(data.blurTotalSeconds || 0));
+      }
+      if (
+        Array.isArray(data.blurEvents) &&
+        (data.blurEvents.length > state.blurEvents.length ||
+          (data.blurEvents.length === state.blurEvents.length && Number(data.blurTotalSeconds || 0) >= state.blurTotalSeconds))
+      ) {
         state.blurEvents = data.blurEvents;
       }
 
@@ -654,11 +842,7 @@ function subscribeOwnSubmission(studentId) {
       console.warn("無法監聽個人作答狀態：", err);
       if (err?.code === "permission-denied" && state.submission) {
         // 若老師在後台解除此裝置鎖定或清空考場，原裝置自動退回報到頁
-        state.submission = null;
-        state.studentId = null;
-        state.studentName = null;
-        state.paperLoaded = false;
-        localStorage.removeItem(STORAGE_KEY_STUDENT_ID);
+        resetLocalStudentSession();
         evaluateCurrentScreen();
       }
     }
@@ -837,6 +1021,12 @@ els.btnNextQ.addEventListener("click", () => {
 });
 
 els.btnSubmitExam.addEventListener("click", () => {
+  hideSubmitError();
+  // 先收起手機虛擬鍵盤，避免遮擋交卷確認視窗
+  if (document.activeElement && typeof document.activeElement.blur === "function") {
+    document.activeElement.blur();
+  }
+
   const unanswered = state.questions.filter((q) => {
     const val = state.answers[q.id];
     return !val || !String(val).trim();

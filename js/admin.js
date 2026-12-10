@@ -311,6 +311,7 @@ function startRealtimeListeners() {
     });
     state.submissions = nextSubs;
     renderProctoringTable();
+    renderGradesTable();
     autoGradePendingSubmissions();
   });
 
@@ -362,6 +363,8 @@ async function loadQuestionsAndKeyFromCloud() {
     });
 
     renderQuestionsEditor();
+    renderProctoringTable();
+    renderGradesTable();
     autoGradePendingSubmissions();
   } catch (err) {
     console.error("讀取題庫與答案失敗：", err);
@@ -497,21 +500,34 @@ function renderProctoringTable() {
 
       const blurCount = Number(sub?.blurCount || 0);
       const blurSecs = Number(sub?.blurTotalSeconds || 0);
-      const hasAlert = blurCount > 0;
+      const blurEvents = Array.isArray(sub?.blurEvents) ? sub.blurEvents : [];
+      const isCurrentlyAway =
+        sub?.status !== "submitted" &&
+        blurEvents.length > 0 &&
+        Boolean(blurEvents[blurEvents.length - 1]?.ongoing);
+      const hasAlert = blurCount > 0 || isCurrentlyAway;
       if (hasAlert) alertCount += 1;
 
-      const blurHtml = hasAlert
-        ? `<span class="badge badge-danger">🚨 離頁 ${blurCount} 次（共 ${blurSecs} 秒）</span>`
-        : sub
-          ? `<span class="badge badge-success">正常</span>`
-          : `<span style="color:var(--text-muted);">--</span>`;
-
-      const scoreHtml =
-        sub?.status === "submitted" && grade
-          ? `<strong>${grade.totalScore}</strong> / ${grade.totalMax}`
-          : sub?.status === "submitted"
-            ? `<span class="badge badge-warning">計分中...</span>`
+      const blurHtml = isCurrentlyAway
+        ? `<span class="badge badge-away-live">🚨 正在離開畫面中！（第 ${blurCount} 次）</span>`
+        : hasAlert
+          ? `<span class="badge badge-danger">🚨 離頁 ${blurCount} 次（共 ${blurSecs} 秒）</span>`
+          : sub
+            ? `<span class="badge badge-success">正常</span>`
             : `<span style="color:var(--text-muted);">--</span>`;
+
+      let scoreHtml = `<span style="color:var(--text-muted);">--</span>`;
+      if (sub?.status === "submitted" && grade) {
+        scoreHtml = `<strong>${grade.totalScore}</strong> / ${grade.totalMax}`;
+      } else if (sub && state.answerKey && Object.keys(state.answerKey.items || {}).length > 0) {
+        const live = gradeFullSubmission(sub, state.answerKey, grade?.manualOverrides || {});
+        scoreHtml =
+          sub.status === "submitted"
+            ? `<strong>${live.totalScore}</strong> / ${live.totalMax}`
+            : `<span class="badge badge-info">暫計 ${live.totalScore} / ${live.totalMax}</span>`;
+      } else if (sub?.status === "submitted") {
+        scoreHtml = `<span class="badge badge-warning">計分中...</span>`;
+      }
 
       return `
         <tr class="${hasAlert ? "row-alert" : ""}">
@@ -1232,22 +1248,42 @@ function renderGradesTable() {
 
       const blurCount = Number(sub?.blurCount || 0);
       const blurSecs = Number(sub?.blurTotalSeconds || 0);
-      const blurLabel =
-        blurCount > 0
+      const blurEvents = Array.isArray(sub?.blurEvents) ? sub.blurEvents : [];
+      const isCurrentlyAway =
+        sub?.status !== "submitted" &&
+        blurEvents.length > 0 &&
+        Boolean(blurEvents[blurEvents.length - 1]?.ongoing);
+
+      const blurLabel = isCurrentlyAway
+        ? `<span class="badge badge-away-live">🚨 正在離開（第 ${blurCount} 次）</span>`
+        : blurCount > 0
           ? `<span class="badge badge-danger">${blurCount} 次 / ${blurSecs} 秒</span>`
           : sub
             ? `<span class="badge badge-success">0 次</span>`
             : "--";
 
+      const displayGrade =
+        grade ||
+        (sub && state.answerKey && Object.keys(state.answerKey.items || {}).length > 0
+          ? gradeFullSubmission(sub, state.answerKey, {})
+          : null);
+      const isProvisional = Boolean(sub && sub.status !== "submitted" && displayGrade);
+
       return `
-        <tr class="${blurCount > 0 ? "row-alert" : ""}">
+        <tr class="${blurCount > 0 || isCurrentlyAway ? "row-alert" : ""}">
           <td><strong>${escapeHtml(student.id)}</strong></td>
           <td>${escapeHtml(student.name)}</td>
-          <td>${grade ? `${grade.mcqScore} / ${grade.mcqMax}（對 ${grade.mcqCorrectCount}/${grade.mcqTotalCount} 題）` : "--"}</td>
-          <td>${grade ? `${grade.essayScore} / ${grade.essayMax}` : "--"}</td>
-          <td>${grade ? `<strong style="font-size:1.05rem; color:${grade.totalScore >= 60 ? "var(--success)" : "var(--danger)"};">${grade.totalScore}</strong>` : "--"}</td>
+          <td>${displayGrade ? `${displayGrade.mcqScore} / ${displayGrade.mcqMax}（對 ${displayGrade.mcqCorrectCount}/${displayGrade.mcqTotalCount} 題）` : "--"}</td>
+          <td>${displayGrade ? `${displayGrade.essayScore} / ${displayGrade.essayMax}` : "--"}</td>
+          <td>${
+            displayGrade
+              ? isProvisional
+                ? `<span class="badge badge-info">暫計 ${displayGrade.totalScore}</span>`
+                : `<strong style="font-size:1.05rem; color:${displayGrade.totalScore >= 60 ? "var(--success)" : "var(--danger)"};">${displayGrade.totalScore}</strong>`
+              : "--"
+          }</td>
           <td>${blurLabel}</td>
-          <td>${sub?.submittedAt ? formatDateTime(sub.submittedAt) : "--"}</td>
+          <td>${sub?.submittedAt ? formatDateTime(sub.submittedAt) : sub ? `<span class="badge badge-warning">作答中</span>` : "--"}</td>
           <td>
             ${sub ? `<button type="button" class="btn btn-primary btn-sm btn-open-grade-detail" data-sid="${escapeHtml(student.id)}">詳細與複核</button>` : `<span style="color:var(--text-muted);">未作答</span>`}
           </td>
@@ -1299,7 +1335,11 @@ function openStudentDetailModal(studentId) {
   let blurSectionHtml = "";
   if (blurEvents.length > 0) {
     const listHtml = blurEvents
-      .map((ev, i) => `<li>第 ${i + 1} 次：${formatDateTime(ev.at)}（離開約 <strong>${ev.seconds} 秒</strong>）</li>`)
+      .map((ev, i) =>
+        ev.ongoing
+          ? `<li>第 ${i + 1} 次：${formatDateTime(ev.at)}（<strong style="color:var(--danger);">目前仍在離開畫面中</strong>）</li>`
+          : `<li>第 ${i + 1} 次：${formatDateTime(ev.at)}（離開約 <strong>${ev.seconds} 秒</strong>）</li>`
+      )
       .join("");
     blurSectionHtml = `
       <div class="alert alert-danger">
