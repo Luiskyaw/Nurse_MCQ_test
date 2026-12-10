@@ -4,6 +4,13 @@
  */
 
 export const GEMINI_MODEL = "gemini-4-hydrogen";
+export const GEMINI_FALLBACK_MODELS = [
+  "gemini-4-hydrogen",
+  "gemini-3.5-flash-lite",
+  "gemini-4-argon",
+  "gemini-3.1-flash-lite",
+  "gemini-4-neon"
+];
 const INTERACTIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1/interactions";
 
 /**
@@ -284,10 +291,68 @@ function extractTextFromInteractionResponse(data) {
 }
 
 /**
+ * 判斷錯誤是否屬於暫時性伺服器壅塞／限流，可自動切換備援模型重試
+ */
+function isRetryableModelError(status, message = "") {
+  const lower = String(message || "").toLowerCase();
+  return (
+    status === 503 ||
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded") ||
+    lower.includes("unavailable") ||
+    lower.includes("temporarily") ||
+    lower.includes("resource exhausted")
+  );
+}
+
+/**
+ * 單一模型呼叫 Interactions API
+ */
+async function callGeminiInteraction(trimmedKey, modelName, inputParts) {
+  const response = await fetch(INTERACTIONS_ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": trimmedKey
+    },
+    body: JSON.stringify({
+      model: modelName,
+      store: false,
+      input: inputParts,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: EXAM_JSON_SCHEMA
+      }
+    })
+  });
+
+  if (!response.ok) {
+    let errDetail = `HTTP ${response.status}`;
+    try {
+      const errJson = await response.json();
+      errDetail = errJson?.error?.message || JSON.stringify(errJson);
+    } catch {
+      errDetail = await response.text();
+    }
+    const err = new Error(errDetail);
+    err.httpStatus = response.status;
+    throw err;
+  }
+
+  return response.json();
+}
+
+/**
  * 呼叫 Gemini API 解析多個考卷/答案檔案，回傳標準化題庫陣列
  */
 export async function parseExamFilesWithGemini({
   apiKey,
+  model = "auto",
   files = [],
   extraText = "",
   defaultMcqPoints = 4,
@@ -334,38 +399,54 @@ export async function parseExamFilesWithGemini({
 
   inputParts.push({ type: "text", text: promptText });
 
-  onProgress(`正在呼叫 Gemini (${GEMINI_MODEL}) 進行 AI 結構化出題解析...`);
+  const candidateModels =
+    !model || model === "auto"
+      ? GEMINI_FALLBACK_MODELS
+      : [model];
 
-  const response = await fetch(INTERACTIONS_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": trimmedKey
-    },
-    body: JSON.stringify({
-      model: GEMINI_MODEL,
-      store: false,
-      input: inputParts,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: EXAM_JSON_SCHEMA
-      }
-    })
-  });
+  let data = null;
+  let usedModel = candidateModels[0];
+  let lastError = null;
 
-  if (!response.ok) {
-    let errDetail = `HTTP ${response.status}`;
+  for (let i = 0; i < candidateModels.length; i++) {
+    const currentModel = candidateModels[i];
+    onProgress(
+      i === 0
+        ? `正在呼叫 Gemini (${currentModel}) 進行 AI 結構化出題解析...`
+        : `前一個模型目前尖峰壅塞，自動切換至 ${currentModel} 重試中...`
+    );
+
     try {
-      const errJson = await response.json();
-      errDetail = errJson?.error?.message || JSON.stringify(errJson);
-    } catch {
-      errDetail = await response.text();
+      data = await callGeminiInteraction(trimmedKey, currentModel, inputParts);
+      usedModel = currentModel;
+      break;
+    } catch (err) {
+      lastError = err;
+      const hasNext = i < candidateModels.length - 1;
+      if (hasNext && (isRetryableModelError(err.httpStatus, err.message) || err.httpStatus === 404)) {
+        console.warn(`模型 ${currentModel} 暫時無法使用，切換下一個備援模型：`, err.message);
+        continue;
+      }
+      // 單一指定模型遇到暫時壅塞時，等待 2 秒再重試一次
+      if (!hasNext && candidateModels.length === 1 && isRetryableModelError(err.httpStatus, err.message)) {
+        onProgress(`${currentModel} 目前尖峰壅塞，2 秒後自動重試一次...`);
+        await new Promise((r) => setTimeout(r, 2000));
+        try {
+          data = await callGeminiInteraction(trimmedKey, currentModel, inputParts);
+          usedModel = currentModel;
+          break;
+        } catch (retryErr) {
+          lastError = retryErr;
+        }
+      }
+      throw new Error(`Gemini API 呼叫失敗（${currentModel}）：${lastError.message}`);
     }
-    throw new Error(`Gemini API 呼叫失敗：${errDetail}`);
   }
 
-  const data = await response.json();
+  if (!data) {
+    throw new Error(`Gemini API 呼叫失敗：${lastError?.message || "所有備援模型皆暫時壅塞，請稍後再試。"}`);
+  }
+
   const rawJsonText = extractTextFromInteractionResponse(data);
   if (!rawJsonText) {
     throw new Error("Gemini 未回傳有效內容，請再試一次或檢查檔案是否為空白。");
@@ -420,6 +501,7 @@ export async function parseExamFilesWithGemini({
   return {
     examTitle: String(parsed.examTitle || "").trim(),
     questions: normalizedQuestions,
-    notes: String(parsed.notes || "").trim()
+    notes: String(parsed.notes || "").trim(),
+    usedModel
   };
 }

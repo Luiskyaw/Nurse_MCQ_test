@@ -88,6 +88,7 @@ const els = {
 
   // Tab 2: 題庫與 AI 匯入
   geminiApiKey: document.getElementById("gemini-api-key"),
+  geminiModelSelect: document.getElementById("gemini-model-select"),
   defaultMcqPoints: document.getElementById("default-mcq-points"),
   defaultEssayPoints: document.getElementById("default-essay-points"),
   fileDropzone: document.getElementById("file-dropzone"),
@@ -723,6 +724,7 @@ function initAiImporterUI() {
     try {
       const result = await parseExamFilesWithGemini({
         apiKey,
+        model: els.geminiModelSelect ? els.geminiModelSelect.value : "auto",
         files: state.selectedFiles,
         extraText: els.extraImportText.value,
         defaultMcqPoints: Number(els.defaultMcqPoints.value) || 4,
@@ -743,7 +745,7 @@ function initAiImporterUI() {
       const essayCnt = state.questions.filter((q) => q.type === "essay").length;
       els.aiImportStatus.className = "alert alert-success";
       els.aiImportStatus.textContent =
-        `✅ AI 解析完成！共萃取 ${mcqCnt} 題選擇題、${essayCnt} 題問答題。` +
+        `✅ AI 解析完成（使用模型：${result.usedModel}）！共萃取 ${mcqCnt} 題選擇題、${essayCnt} 題問答題。` +
         (result.notes ? ` 備註：${result.notes}` : "") +
         ` 請檢查下方預覽內容後，按下「儲存考卷至雲端」。`;
     } catch (err) {
