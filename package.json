@@ -1,0 +1,31 @@
+{
+  "name": "nurse-mcq-exam",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start",
+    "db:push": "tsx scripts/db-push.ts",
+    "db:seed": "tsx scripts/db-seed.ts",
+    "lint": "next lint"
+  },
+  "dependencies": {
+    "mammoth": "1.9.1",
+    "nanoid": "5.1.5",
+    "next": "^15.5.29",
+    "officeparser": "5.1.1",
+    "postgres": "3.4.7",
+    "qrcode": "1.5.4",
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.1",
+    "@types/qrcode": "1.5.5",
+    "@types/react": "19.1.13",
+    "@types/react-dom": "19.1.9",
+    "tsx": "4.20.5",
+    "typescript": "5.9.2"
+  }
+}
