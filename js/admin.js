@@ -49,6 +49,7 @@ const state = {
   expandedQuestionIds: new Set(),
   filterMode: "all",
   searchQuery: "",
+  clockOffsetMs: 0,
   timerInterval: null,
   unsubscribes: []
 };
@@ -286,7 +287,7 @@ function updateAdminTimer() {
       typeof state.exam.endsAt.toMillis === "function"
         ? state.exam.endsAt.toMillis()
         : Number(state.exam.endsAt);
-    const diff = endsMs - Date.now();
+    const diff = endsMs - (Date.now() + state.clockOffsetMs);
     if (diff <= 0) {
       els.adminTimerDisplay.textContent = "00:00 (已截止)";
       els.adminTimerPill.classList.add("timer-urgent");
@@ -736,13 +737,38 @@ els.btnStartExam.addEventListener("click", async () => {
   if (!ok) return;
 
   try {
-    const endsAt = Timestamp.fromMillis(Date.now() + durationMinutes * 60 * 1000);
+    const writeStartMs = Date.now();
+    const initialEndsAt = Timestamp.fromMillis(writeStartMs + state.clockOffsetMs + durationMinutes * 60 * 1000);
     await saveExamMetaPatch({
       status: "active",
       startedAt: serverTimestamp(),
-      endsAt
+      endsAt: initialEndsAt
     });
-    showToast(`🟢 考試已正式開始！限時 ${durationMinutes} 分鐘。`);
+    const writeEndMs = Date.now();
+
+    // 以 Firestore 伺服器時間 startedAt 精準校準 endsAt，確保老師控制台與全班手機倒數完全同步
+    try {
+      const freshSnap = await getDoc(doc(state.db, ...COLLECTIONS.EXAM_DOC));
+      const serverStartTs = freshSnap.exists() ? freshSnap.data()?.startedAt : null;
+      if (serverStartTs && typeof serverStartTs.toMillis === "function") {
+        const localMidMs = Math.round((writeStartMs + writeEndMs) / 2);
+        const offset = serverStartTs.toMillis() - localMidMs;
+        if (Math.abs(offset) < 86400000) {
+          state.clockOffsetMs = Math.abs(offset) > 2000 ? offset : 0;
+        }
+        const exactEndsMs = serverStartTs.toMillis() + durationMinutes * 60 * 1000;
+        if (Math.abs(exactEndsMs - initialEndsAt.toMillis()) > 2000) {
+          await updateDoc(doc(state.db, ...COLLECTIONS.EXAM_DOC), {
+            endsAt: Timestamp.fromMillis(exactEndsMs),
+            updatedAt: serverTimestamp()
+          });
+        }
+      }
+    } catch (syncErr) {
+      console.warn("伺服器時間微調略過：", syncErr);
+    }
+
+    showToast(`🟢 考試已正式開始！限時 ${durationMinutes} 分鐘（已與雲端時間同步）。`);
   } catch (err) {
     showToast(`開始考試失敗：${err.message}`, "danger");
   }
@@ -755,7 +781,7 @@ async function extendExamTime(extraMinutes) {
   }
   try {
     const currentEndsMs = state.exam.endsAt.toMillis();
-    const baseMs = Math.max(currentEndsMs, Date.now());
+    const baseMs = Math.max(currentEndsMs, Date.now() + state.clockOffsetMs);
     const newEndsAt = Timestamp.fromMillis(baseMs + extraMinutes * 60 * 1000);
     await updateDoc(doc(state.db, ...COLLECTIONS.EXAM_DOC), {
       endsAt: newEndsAt,
@@ -1560,10 +1586,11 @@ async function saveQuestionsToCloud() {
     state.publicPaperQuestions = publicQuestions;
     state.answerKey = { items: secretItems };
 
-    // 4. 額外同步老師的完整題庫（含未勾選題目）至 exam_secret/question_bank
+    // 4. 額外同步老師的完整題庫（含未勾選題目，上限 500 題）至 exam_secret/question_bank 跨電腦備份
+    let cloudBankSynced = false;
     try {
       await setDoc(doc(state.db, ...COLLECTIONS.QUESTION_BANK_DOC), {
-        questions: state.questions.map((q, idx) => ({
+        questions: state.questions.slice(0, 500).map((q, idx) => ({
           id: q.id || `q_${idx + 1}`,
           order: idx + 1,
           type: q.type,
@@ -1584,16 +1611,18 @@ async function saveQuestionsToCloud() {
         essayDrawCount: stats.actualEssayDraw,
         updatedAt: serverTimestamp()
       });
+      cloudBankSynced = true;
     } catch (bankErr) {
-      console.warn("完整題庫雲端備份跳過（已安全備份在本機瀏覽器）：", bankErr);
+      console.warn("完整題庫雲端備份失敗（已安全備份在本機瀏覽器）：", bankErr);
     }
 
     const isRandomPool =
       stats.checkedMcqs.length > stats.actualMcqDraw || stats.checkedEssays.length > stats.actualEssayDraw;
+    const bankSuffix = cloudBankSynced ? `；完整題庫 ${Math.min(state.questions.length, 500)} 題已跨電腦雲端備份` : "";
     showToast(
       isRandomPool
-        ? `💾 已儲存！已勾選題池 ${publicQuestions.length} 題 → 每位考生隨機抽考 ${stats.actualMcqDraw} 題選擇＋${stats.actualEssayDraw} 題問答（滿分 ${stats.totalPts} 分）！`
-        : `💾 考卷已安全儲存至雲端！（已勾選 ${stats.actualMcqDraw} 題選擇＋${stats.actualEssayDraw} 題問答，總分 ${stats.totalPts} 分）`
+        ? `💾 已儲存！已勾選題池 ${publicQuestions.length} 題 → 每位考生隨機抽考 ${stats.actualMcqDraw} 題選擇＋${stats.actualEssayDraw} 題問答（滿分 ${stats.totalPts} 分${bankSuffix}）`
+        : `💾 考卷已安全儲存至雲端！（已勾選 ${stats.actualMcqDraw} 題選擇＋${stats.actualEssayDraw} 題問答，總分 ${stats.totalPts} 分${bankSuffix}）`
     );
   } catch (err) {
     console.error("儲存考卷失敗：", err);

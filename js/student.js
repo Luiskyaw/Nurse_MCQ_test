@@ -98,6 +98,7 @@ const state = {
   leaveDebounceTimer: null,
   hasLoggedCurrentLeave: false,
   clockOffsetMs: 0,
+  clockCalibrated: false,
   blurCount: 0,
   blurTotalSeconds: 0,
   blurEvents: [],
@@ -254,6 +255,7 @@ function attachAntiCheatListeners() {
     if (document.hidden) {
       handleLeave(true);
     } else {
+      updateCountdownNow();
       handleReturn();
     }
   });
@@ -267,6 +269,7 @@ function attachAntiCheatListeners() {
   });
 
   window.addEventListener("focus", () => {
+    updateCountdownNow();
     handleReturn();
   });
 }
@@ -359,35 +362,59 @@ function updateTimerDisplays(text, isUrgent) {
   if (els.inlineTimerPill) els.inlineTimerPill.classList.toggle("timer-urgent", isUrgent);
 }
 
+function updateCountdownNow() {
+  if (!isActivelyTakingExam()) return;
+  const endsAtMs = getExamEndTimeMs();
+  if (!endsAtMs || !Number.isFinite(endsAtMs)) {
+    updateTimerDisplays("計時同步中", false);
+    return;
+  }
+
+  const estimatedServerNow = Date.now() + state.clockOffsetMs;
+  const remainingMs = endsAtMs - estimatedServerNow;
+
+  if (remainingMs <= 0) {
+    updateTimerDisplays("00:00", true);
+    stopCountdownTimer();
+    submitExam(true, "考試時間已到，系統自動為您交卷。");
+    return;
+  }
+
+  const totalSec = Math.ceil(remainingMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  const formatted = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  updateTimerDisplays(formatted, totalSec <= 300);
+}
+
 function startCountdownTimer() {
-  const update = () => {
-    if (!isActivelyTakingExam()) return;
-    const endsAtMs = getExamEndTimeMs();
-    if (!endsAtMs || !Number.isFinite(endsAtMs)) {
-      updateTimerDisplays("計時同步中", false);
-      return;
-    }
-
-    const estimatedServerNow = Date.now() + state.clockOffsetMs;
-    const remainingMs = endsAtMs - estimatedServerNow;
-
-    if (remainingMs <= 0) {
-      updateTimerDisplays("00:00", true);
-      stopCountdownTimer();
-      submitExam(true, "考試時間已到，系統自動為您交卷。");
-      return;
-    }
-
-    const totalSec = Math.ceil(remainingMs / 1000);
-    const mins = Math.floor(totalSec / 60);
-    const secs = totalSec % 60;
-    const formatted = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-    updateTimerDisplays(formatted, totalSec <= 300);
-  };
-
-  update();
+  updateCountdownNow();
   if (!state.timerInterval) {
-    state.timerInterval = window.setInterval(update, 1000);
+    state.timerInterval = window.setInterval(updateCountdownNow, 1000);
+  }
+}
+
+/**
+ * 僅在「剛剛完成一筆 fresh serverTimestamp() 寫入」時校正本機與伺服器時差，
+ * 絕對不用歷史時間戳計算（避免離開畫面或久未存檔時把倒數重設回起點）
+ */
+async function calibrateClockFromFreshWrite(subRef, fieldName, writeStartMs, writeEndMs) {
+  if (state.clockCalibrated) return;
+  const rttMs = writeEndMs - writeStartMs;
+  if (rttMs < 0 || rttMs > 5000) return;
+  try {
+    const snap = await getDoc(subRef);
+    const ts = snap.exists() ? snap.data()?.[fieldName] : null;
+    if (ts && typeof ts.toMillis === "function") {
+      const localMidMs = Math.round((writeStartMs + writeEndMs) / 2);
+      const offset = ts.toMillis() - localMidMs;
+      // 一般手機/電腦都有 NTP 同步；僅在確實存在 >3 秒時差時套用校正
+      state.clockOffsetMs = Math.abs(offset) > 3000 && Math.abs(offset) < 86400000 ? offset : 0;
+      state.clockCalibrated = true;
+      updateCountdownNow();
+    }
+  } catch {
+    // 忽略校正讀取錯誤，保留預設本機時間
   }
 }
 
@@ -633,11 +660,17 @@ async function flushSaveToFirestore() {
     return;
   }
   try {
-    await updateDoc(doc(state.db, COLLECTIONS.SUBMISSIONS, state.studentId), {
+    const subRef = doc(state.db, COLLECTIONS.SUBMISSIONS, state.studentId);
+    const writeStartMs = Date.now();
+    await updateDoc(subRef, {
       answers: state.answers,
       status: "in_progress",
       lastSavedAt: serverTimestamp()
     });
+    const writeEndMs = Date.now();
+    if (!state.clockCalibrated) {
+      calibrateClockFromFreshWrite(subRef, "lastSavedAt", writeStartMs, writeEndMs);
+    }
     els.autosaveStatus.textContent = `已自動暫存 (${new Date().toLocaleTimeString("zh-TW", { hour12: false })})`;
     els.autosaveStatus.className = "badge badge-success";
   } catch (err) {
@@ -797,16 +830,6 @@ function subscribeOwnSubmission(studentId) {
       state.studentId = data.studentId;
       state.studentName = data.studentName;
 
-      // 利用伺服器時間戳自動校正本機與伺服器時差（避免手機時鐘快慢造成倒數錯誤）
-      const serverTs = data.lastSavedAt || data.joinedAt;
-      if (serverTs && typeof serverTs.toMillis === "function" && !snap.metadata?.hasPendingWrites) {
-        const diff = serverTs.toMillis() - Date.now();
-        // 僅在誤差超過 5 秒且小於 24 小時時校正
-        if (Math.abs(diff) > 5000 && Math.abs(diff) < 86400000) {
-          state.clockOffsetMs = diff;
-        }
-      }
-
       if (Number(data.blurCount || 0) > state.blurCount) {
         state.blurCount = Math.trunc(Number(data.blurCount || 0));
       }
@@ -959,6 +982,7 @@ els.checkinForm.addEventListener("submit", async (e) => {
     }
 
     const initialStatus = state.exam?.status === "active" ? "in_progress" : "waiting";
+    const writeStartMs = Date.now();
     await setDoc(subRef, {
       ownerUid: state.uid,
       studentId: matched.id,
@@ -974,8 +998,10 @@ els.checkinForm.addEventListener("submit", async (e) => {
       autoSubmitted: false,
       autoSubmitReason: ""
     });
+    const writeEndMs = Date.now();
 
     localStorage.setItem(STORAGE_KEY_STUDENT_ID, matched.id);
+    calibrateClockFromFreshWrite(subRef, "joinedAt", writeStartMs, writeEndMs);
     subscribeOwnSubmission(matched.id);
   } catch (err) {
     console.error("報到失敗：", err);
