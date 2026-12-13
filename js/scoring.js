@@ -113,14 +113,19 @@ export function gradeMcqQuestion(studentChoice, correctKey, maxPoints = 4) {
 }
 
 /**
- * 批改整份考卷（支援保留老師人工覆核分數 manualOverrides）
+ * 批改整份考卷（支援保留老師人工覆核分數 manualOverrides，並支援每位學生隨機抽題子集合）
  * @param {Object} submission 學生作答文件 { answers: { [qId]: string } }
  * @param {Object} answerKey 老師答案卷 { items: { [qId]: { type, correctKey?, keywords?, points, rounding? } } }
  * @param {Object} manualOverrides 老師手動調整 { [qId]: number }
+ * @param {string[]|Set<string>|null} assignedQuestionIds 該生實際抽到的題目 ID 清單（若為 null 則批改全部題目）
  */
-export function gradeFullSubmission(submission, answerKey, manualOverrides = {}) {
+export function gradeFullSubmission(submission, answerKey, manualOverrides = {}, assignedQuestionIds = null) {
   const answers = submission?.answers || {};
   const items = answerKey?.items || {};
+  const assignedSet =
+    assignedQuestionIds && (assignedQuestionIds instanceof Set ? assignedQuestionIds.size > 0 : assignedQuestionIds.length > 0)
+      ? new Set(assignedQuestionIds)
+      : null;
 
   let mcqScore = 0;
   let mcqMax = 0;
@@ -134,6 +139,7 @@ export function gradeFullSubmission(submission, answerKey, manualOverrides = {})
   const breakdown = {};
 
   for (const [qId, spec] of Object.entries(items)) {
+    if (assignedSet && !assignedSet.has(qId)) continue;
     const pts = Number(spec.points || 0);
     if (spec.type === "mcq") {
       mcqTotalCount += 1;
@@ -238,6 +244,54 @@ export function seededShuffle(list, seedText) {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+/**
+ * 依學號與開考種子，從已勾選題池中為單一學生抽出指定題數並亂序
+ * - 例：勾選 33 題選擇題、設定抽考 22 題 → 每位同學依學號隨機抽出不同的 22 題
+ * - 同一位同學重新整理頁面會拿到完全相同的 22 題與選項順序，後台批改也據此精準對題
+ */
+export function selectQuestionsForStudent(
+  poolQuestions = [],
+  studentId = "",
+  seedKey = "1",
+  {
+    mcqDrawCount = null,
+    essayDrawCount = null,
+    shuffleQuestions = true,
+    shuffleOptions = true
+  } = {}
+) {
+  const list = Array.isArray(poolQuestions) ? poolQuestions : [];
+  const mcqs = list.filter((q) => q.type === "mcq");
+  const essays = list.filter((q) => q.type === "essay");
+
+  const targetMcq =
+    Number(mcqDrawCount) > 0 ? Math.min(Math.trunc(Number(mcqDrawCount)), mcqs.length) : mcqs.length;
+  const targetEssay =
+    Number(essayDrawCount) > 0 ? Math.min(Math.trunc(Number(essayDrawCount)), essays.length) : essays.length;
+
+  const baseSeed = `${studentId}_${seedKey || "1"}`;
+  const needShuffleMcq = Boolean(shuffleQuestions) || targetMcq < mcqs.length;
+  const needShuffleEssay = Boolean(shuffleQuestions) || targetEssay < essays.length;
+
+  const pickedMcqs = (needShuffleMcq ? seededShuffle(mcqs, `${baseSeed}_mcq`) : mcqs).slice(0, targetMcq);
+  const pickedEssays = (needShuffleEssay ? seededShuffle(essays, `${baseSeed}_essay`) : essays).slice(0, targetEssay);
+
+  return [...pickedMcqs, ...pickedEssays].map((q, idx) => {
+    if (q.type === "mcq" && shuffleOptions && Array.isArray(q.options)) {
+      return {
+        ...q,
+        displayNumber: idx + 1,
+        displayOptions: seededShuffle(q.options, `${baseSeed}_opt_${q.id}`)
+      };
+    }
+    return {
+      ...q,
+      displayNumber: idx + 1,
+      displayOptions: q.options || []
+    };
+  });
 }
 
 /**

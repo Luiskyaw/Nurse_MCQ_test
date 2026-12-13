@@ -27,22 +27,28 @@ import {
   Timestamp,
   writeBatch
 } from "./firebase-client.js";
-import { gradeFullSubmission, parseRosterText } from "./scoring.js";
+import { gradeFullSubmission, parseRosterText, selectQuestionsForStudent } from "./scoring.js";
 import { parseExamFilesWithGemini } from "./gemini-importer.js";
 
 const STORAGE_KEY_GEMINI = "nurse_exam_teacher_gemini_key";
+const STORAGE_KEY_FULL_BANK = "nurse_exam_teacher_full_bank_v1";
 
 const state = {
   db: null,
   auth: null,
   user: null,
   exam: null,
-  questions: [], // 合併公開題幹＋秘密答案後的完整編輯陣列
+  questions: [], // 完整題庫（含已勾選與未勾選題目，每題含 selected: boolean）
+  publicPaperQuestions: [], // 目前已發佈在 exam_public/paper 的勾選題池（供精準對應每位學生的隨機抽題）
   answerKey: null, // exam_secret/answer_key 原始內容
   submissions: {}, // { [studentId]: submissionData }
   grades: {}, // { [studentId]: gradeData }
   selectedFiles: [],
   activeDetailStudentId: null,
+  compactMode: false,
+  expandedQuestionIds: new Set(),
+  filterMode: "all",
+  searchQuery: "",
   timerInterval: null,
   unsubscribes: []
 };
@@ -96,10 +102,21 @@ const els = {
   fileChipList: document.getElementById("file-chip-list"),
   extraImportText: document.getElementById("extra-import-text"),
   aiImportStatus: document.getElementById("ai-import-status"),
+  optAppendImport: document.getElementById("opt-append-import"),
   btnRunAiImport: document.getElementById("btn-run-ai-import"),
   btnLoadSample: document.getElementById("btn-load-sample"),
   btnApplyDefaultPoints: document.getElementById("btn-apply-default-points"),
   questionSummaryText: document.getElementById("question-summary-text"),
+  mcqDrawCountInput: document.getElementById("mcq-draw-count"),
+  essayDrawCountInput: document.getElementById("essay-draw-count"),
+  drawModeStatus: document.getElementById("draw-mode-status"),
+  qFilterSelect: document.getElementById("q-filter-select"),
+  qSearchInput: document.getElementById("q-search-input"),
+  btnSelectAllQ: document.getElementById("btn-select-all-q"),
+  btnUnselectAllQ: document.getElementById("btn-unselect-all-q"),
+  randomPickCountInput: document.getElementById("random-pick-count"),
+  btnRandomPickMcq: document.getElementById("btn-random-pick-mcq"),
+  btnToggleCompact: document.getElementById("btn-toggle-compact"),
   questionsEditorList: document.getElementById("questions-editor-list"),
   btnAddMcq: document.getElementById("btn-add-mcq"),
   btnAddEssay: document.getElementById("btn-add-essay"),
@@ -336,6 +353,41 @@ function stopRealtimeListeners() {
   state.unsubscribes = [];
 }
 
+function getAssignedQuestionsForStudent(studentId) {
+  const pool =
+    state.publicPaperQuestions.length > 0
+      ? state.publicPaperQuestions
+      : state.questions.filter((q) => q.selected !== false);
+  const seedKey = String(state.exam?.startedAt?.seconds || "1");
+  return selectQuestionsForStudent(pool, studentId, seedKey, {
+    mcqDrawCount: state.exam?.mcqCount,
+    essayDrawCount: state.exam?.essayCount,
+    shuffleQuestions: state.exam?.shuffleQuestions !== false,
+    shuffleOptions: state.exam?.shuffleOptions !== false
+  });
+}
+
+function getAssignedQuestionIdsForStudent(studentId) {
+  const assigned = getAssignedQuestionsForStudent(studentId);
+  return assigned.length > 0 ? assigned.map((q) => q.id) : null;
+}
+
+function saveFullBankToLocalCache() {
+  try {
+    localStorage.setItem(
+      STORAGE_KEY_FULL_BANK,
+      JSON.stringify({
+        questions: state.questions,
+        mcqDrawCount: Number(els.mcqDrawCountInput?.value || 22),
+        essayDrawCount: Number(els.essayDrawCountInput?.value || 2),
+        savedAt: Date.now()
+      })
+    );
+  } catch {
+    // 忽略本機容量限制
+  }
+}
+
 async function loadQuestionsAndKeyFromCloud() {
   try {
     const [paperSnap, keySnap] = await Promise.all([
@@ -345,22 +397,86 @@ async function loadQuestionsAndKeyFromCloud() {
 
     const publicQs = paperSnap.exists() ? paperSnap.data().questions || [] : [];
     const secretItems = keySnap.exists() ? keySnap.data().items || {} : {};
+    state.publicPaperQuestions = publicQs;
     state.answerKey = keySnap.exists() ? keySnap.data() : { items: {} };
 
-    state.questions = publicQs.map((q) => {
-      const secret = secretItems[q.id] || {};
-      if (q.type === "mcq") {
+    // 優先載入完整題庫（含未勾選題目）：先讀雲端 exam_secret/question_bank，若尚未開放則讀本機備份
+    let fullBankLoaded = false;
+    try {
+      const bankSnap = await getDoc(doc(state.db, ...COLLECTIONS.QUESTION_BANK_DOC));
+      if (bankSnap.exists() && Array.isArray(bankSnap.data().questions) && bankSnap.data().questions.length > 0) {
+        const bankData = bankSnap.data();
+        state.questions = bankData.questions.map((q) => ({
+          ...q,
+          selected: q.selected !== false
+        }));
+        if (els.mcqDrawCountInput && Number.isFinite(Number(bankData.mcqDrawCount))) {
+          els.mcqDrawCountInput.value = Number(bankData.mcqDrawCount);
+        }
+        if (els.essayDrawCountInput && Number.isFinite(Number(bankData.essayDrawCount))) {
+          els.essayDrawCountInput.value = Number(bankData.essayDrawCount);
+        }
+        fullBankLoaded = true;
+      }
+    } catch {
+      // 若 firestore.rules 尚未更新 question_bank，自動改走本機快取或公開考卷
+    }
+
+    if (!fullBankLoaded) {
+      try {
+        const cachedRaw = localStorage.getItem(STORAGE_KEY_FULL_BANK);
+        if (cachedRaw) {
+          const cached = JSON.parse(cachedRaw);
+          if (Array.isArray(cached.questions) && cached.questions.length > publicQs.length) {
+            // 同步勾選狀態與雲端已發佈題池一致
+            const publishedIds = new Set(publicQs.map((q) => q.id));
+            state.questions = cached.questions.map((q) => ({
+              ...q,
+              selected: publishedIds.size > 0 ? publishedIds.has(q.id) : q.selected !== false
+            }));
+            if (els.mcqDrawCountInput && Number.isFinite(Number(cached.mcqDrawCount))) {
+              els.mcqDrawCountInput.value = Number(cached.mcqDrawCount);
+            }
+            if (els.essayDrawCountInput && Number.isFinite(Number(cached.essayDrawCount))) {
+              els.essayDrawCountInput.value = Number(cached.essayDrawCount);
+            }
+            fullBankLoaded = true;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!fullBankLoaded) {
+      state.questions = publicQs.map((q) => {
+        const secret = secretItems[q.id] || {};
+        if (q.type === "mcq") {
+          return {
+            ...q,
+            selected: true,
+            correctKey: secret.correctKey || ""
+          };
+        }
         return {
           ...q,
-          correctKey: secret.correctKey || ""
+          selected: true,
+          keywords: Array.isArray(secret.keywords) ? secret.keywords : [],
+          rounding: secret.rounding || "round1"
         };
+      });
+      if (els.mcqDrawCountInput && Number(state.exam?.mcqCount) > 0) {
+        els.mcqDrawCountInput.value = Number(state.exam.mcqCount);
       }
-      return {
-        ...q,
-        keywords: Array.isArray(secret.keywords) ? secret.keywords : [],
-        rounding: secret.rounding || "round1"
-      };
-    });
+      if (els.essayDrawCountInput && Number(state.exam?.essayCount) > 0) {
+        els.essayDrawCountInput.value = Number(state.exam.essayCount);
+      }
+    }
+
+    // 超過 30 題自動切換為精簡勾選模式，方便快速挑題
+    if (state.questions.length > 30) {
+      state.compactMode = true;
+    }
 
     renderQuestionsEditor();
     renderProctoringTable();
@@ -403,7 +519,8 @@ async function autoGradePendingSubmissions() {
 }
 
 async function computeAndSaveGrade(studentId, submission, manualOverrides = {}) {
-  const result = gradeFullSubmission(submission, state.answerKey, manualOverrides);
+  const assignedIds = getAssignedQuestionIdsForStudent(studentId);
+  const result = gradeFullSubmission(submission, state.answerKey, manualOverrides, assignedIds);
   const subTimeMs = submission.submittedAt?.toMillis ? submission.submittedAt.toMillis() : Date.now();
 
   await setDoc(doc(state.db, COLLECTIONS.GRADES, studentId), {
@@ -520,7 +637,8 @@ function renderProctoringTable() {
       if (sub?.status === "submitted" && grade) {
         scoreHtml = `<strong>${grade.totalScore}</strong> / ${grade.totalMax}`;
       } else if (sub && state.answerKey && Object.keys(state.answerKey.items || {}).length > 0) {
-        const live = gradeFullSubmission(sub, state.answerKey, grade?.manualOverrides || {});
+        const assignedIds = getAssignedQuestionIdsForStudent(student.id);
+        const live = gradeFullSubmission(sub, state.answerKey, grade?.manualOverrides || {}, assignedIds);
         scoreHtml =
           sub.status === "submitted"
             ? `<strong>${live.totalScore}</strong> / ${live.totalMax}`
@@ -750,20 +868,36 @@ function initAiImporterUI() {
         }
       });
 
-      if (result.examTitle) {
+      if (result.examTitle && !els.optAppendImport?.checked) {
         els.examTitleInput.value = result.examTitle;
       }
 
-      state.questions = result.questions;
+      const incoming = result.questions.map((q, idx) => ({
+        ...q,
+        id: `q_${Date.now()}_${idx + 1}`,
+        selected: true
+      }));
+
+      if (els.optAppendImport?.checked && state.questions.length > 0) {
+        state.questions = [...state.questions, ...incoming];
+      } else {
+        state.questions = incoming;
+      }
+
+      if (state.questions.length > 30) {
+        state.compactMode = true;
+      }
+      saveFullBankToLocalCache();
       renderQuestionsEditor();
 
-      const mcqCnt = state.questions.filter((q) => q.type === "mcq").length;
-      const essayCnt = state.questions.filter((q) => q.type === "essay").length;
+      const mcqCnt = incoming.filter((q) => q.type === "mcq").length;
+      const essayCnt = incoming.filter((q) => q.type === "essay").length;
       els.aiImportStatus.className = "alert alert-success";
       els.aiImportStatus.textContent =
-        `✅ AI 解析完成（使用模型：${result.usedModel}）！共萃取 ${mcqCnt} 題選擇題、${essayCnt} 題問答題。` +
+        `✅ AI 解析完成（使用模型：${result.usedModel}）！本次萃取 ${mcqCnt} 題選擇題、${essayCnt} 題問答題` +
+        `（目前題庫總計 ${state.questions.length} 題）。` +
         (result.notes ? ` 備註：${result.notes}` : "") +
-        ` 請檢查下方預覽內容後，按下「儲存考卷至雲端」。`;
+        ` 請在下方勾選要納入考題池的題目、設定抽題數後，按下「儲存考卷至雲端」。`;
     } catch (err) {
       els.aiImportStatus.className = "alert alert-danger";
       els.aiImportStatus.textContent = `❌ ${err.message}`;
@@ -783,6 +917,7 @@ function initAiImporterUI() {
         id: "q_1",
         order: 1,
         type: "mcq",
+        selected: true,
         stem: "有關急性心肌梗塞（AMI）病人之急診初期處置「MONA」原則，下列何者正確？",
         options: [
           { key: "A", text: "Morphine、Oxygen、Nitroglycerin、Aspirin" },
@@ -797,6 +932,7 @@ function initAiImporterUI() {
         id: "q_2",
         order: 2,
         type: "mcq",
+        selected: true,
         stem: "成人靜脈注射氯化鉀（KCl）時，為預防高血鉀引起致命性心律不整，下列護理措施何者最為適當？",
         options: [
           { key: "A", text: "可直接以 IV push 方式於 2 分鐘內緩慢推注" },
@@ -811,6 +947,7 @@ function initAiImporterUI() {
         id: "q_3",
         order: 3,
         type: "essay",
+        selected: true,
         stem: "請簡述敗血性休克（Septic shock）病人之初期護理評估重點與急救處置（請列舉至少三項核心重點）。",
         keywords: [
           "液體復甦/輸液/晶體液/輸液治療",
@@ -840,10 +977,12 @@ function initAiImporterUI() {
 
   els.btnAddMcq.addEventListener("click", () => {
     const seq = state.questions.length + 1;
+    const newId = `q_${Date.now()}_${seq}`;
     state.questions.push({
-      id: `q_${Date.now()}_${seq}`,
+      id: newId,
       order: seq,
       type: "mcq",
+      selected: true,
       stem: "",
       options: [
         { key: "A", text: "" },
@@ -854,26 +993,103 @@ function initAiImporterUI() {
       correctKey: "A",
       points: Number(els.defaultMcqPoints.value) || 4
     });
+    state.expandedQuestionIds.add(newId);
     renderQuestionsEditor();
   });
 
   els.btnAddEssay.addEventListener("click", () => {
     const seq = state.questions.length + 1;
+    const newId = `q_${Date.now()}_${seq}`;
     state.questions.push({
-      id: `q_${Date.now()}_${seq}`,
+      id: newId,
       order: seq,
       type: "essay",
+      selected: true,
       stem: "",
       keywords: [],
       rounding: "round1",
       points: Number(els.defaultEssayPoints.value) || 6
     });
+    state.expandedQuestionIds.add(newId);
+    renderQuestionsEditor();
+  });
+
+  // 抽題數、篩選、批次勾選與精簡檢視事件
+  els.mcqDrawCountInput?.addEventListener("input", () => {
+    updateQuestionSummary();
+    saveFullBankToLocalCache();
+  });
+  els.essayDrawCountInput?.addEventListener("input", () => {
+    updateQuestionSummary();
+    saveFullBankToLocalCache();
+  });
+  els.qFilterSelect?.addEventListener("change", () => {
+    state.filterMode = els.qFilterSelect.value;
+    renderQuestionsEditor();
+  });
+  els.qSearchInput?.addEventListener("input", () => {
+    state.searchQuery = els.qSearchInput.value.trim().toLowerCase();
+    renderQuestionsEditor();
+  });
+  els.btnSelectAllQ?.addEventListener("click", () => {
+    getFilteredQuestionIndices().forEach((idx) => {
+      state.questions[idx].selected = true;
+    });
+    saveFullBankToLocalCache();
+    renderQuestionsEditor();
+  });
+  els.btnUnselectAllQ?.addEventListener("click", () => {
+    getFilteredQuestionIndices().forEach((idx) => {
+      state.questions[idx].selected = false;
+    });
+    saveFullBankToLocalCache();
+    renderQuestionsEditor();
+  });
+  els.btnRandomPickMcq?.addEventListener("click", () => {
+    const count = Math.max(1, Math.trunc(Number(els.randomPickCountInput?.value) || 22));
+    const mcqIndices = [];
+    state.questions.forEach((q, idx) => {
+      if (q.type === "mcq") {
+        q.selected = false;
+        mcqIndices.push(idx);
+      }
+    });
+    if (mcqIndices.length === 0) {
+      alert("目前題庫中沒有選擇題可供勾選。");
+      return;
+    }
+    // Fisher-Yates 隨機挑 N 題選擇題打勾（問答題勾選維持不動）
+    for (let i = mcqIndices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [mcqIndices[i], mcqIndices[j]] = [mcqIndices[j], mcqIndices[i]];
+    }
+    const pickCount = Math.min(count, mcqIndices.length);
+    for (let i = 0; i < pickCount; i++) {
+      state.questions[mcqIndices[i]].selected = true;
+    }
+    saveFullBankToLocalCache();
+    renderQuestionsEditor();
+    showToast(`🎲 已從 ${mcqIndices.length} 題選擇題中隨機勾選 ${pickCount} 題（問答題勾選保持不變）！`);
+  });
+  els.btnToggleCompact?.addEventListener("click", () => {
+    state.compactMode = !state.compactMode;
     renderQuestionsEditor();
   });
 
   els.btnExportJson.addEventListener("click", () => {
     const blob = new Blob(
-      [JSON.stringify({ title: els.examTitleInput.value, questions: state.questions }, null, 2)],
+      [
+        JSON.stringify(
+          {
+            title: els.examTitleInput.value,
+            mcqDrawCount: Number(els.mcqDrawCountInput?.value || 22),
+            essayDrawCount: Number(els.essayDrawCountInput?.value || 2),
+            questions: state.questions
+          },
+          null,
+          2
+        )
+      ],
       { type: "application/json" }
     );
     const a = document.createElement("a");
@@ -890,7 +1106,18 @@ function initAiImporterUI() {
       const parsed = JSON.parse(await file.text());
       if (!Array.isArray(parsed.questions)) throw new Error("JSON 缺少 questions 陣列");
       if (parsed.title) els.examTitleInput.value = parsed.title;
-      state.questions = parsed.questions;
+      if (els.mcqDrawCountInput && Number.isFinite(Number(parsed.mcqDrawCount))) {
+        els.mcqDrawCountInput.value = Number(parsed.mcqDrawCount);
+      }
+      if (els.essayDrawCountInput && Number.isFinite(Number(parsed.essayDrawCount))) {
+        els.essayDrawCountInput.value = Number(parsed.essayDrawCount);
+      }
+      state.questions = parsed.questions.map((q) => ({
+        ...q,
+        selected: q.selected !== false
+      }));
+      if (state.questions.length > 30) state.compactMode = true;
+      saveFullBankToLocalCache();
       renderQuestionsEditor();
       showToast(`已匯入 ${state.questions.length} 題備份題庫！`);
     } catch (err) {
@@ -919,19 +1146,190 @@ function renderFileChips() {
   });
 }
 
-function updateQuestionSummary() {
-  const mcqs = state.questions.filter((q) => q.type === "mcq");
-  const essays = state.questions.filter((q) => q.type === "essay");
-  const mcqPts = mcqs.reduce((acc, q) => acc + Number(q.points || 0), 0);
-  const essayPts = essays.reduce((acc, q) => acc + Number(q.points || 0), 0);
-  const totalPts = Math.round((mcqPts + essayPts) * 100) / 100;
-  const missingMcqAns = mcqs.filter((q) => !q.correctKey).length;
-  const missingEssayKw = essays.filter((q) => !q.keywords || q.keywords.length === 0).length;
+function getFilteredQuestionIndices() {
+  const indices = [];
+  state.questions.forEach((q, idx) => {
+    const isChecked = q.selected !== false;
+    if (state.filterMode === "checked" && !isChecked) return;
+    if (state.filterMode === "unchecked" && isChecked) return;
+    if (state.filterMode === "mcq" && q.type !== "mcq") return;
+    if (state.filterMode === "essay" && q.type !== "essay") return;
+    if (state.searchQuery) {
+      const hay = `${q.stem || ""} ${(q.options || []).map((o) => o.text || "").join(" ")} ${(q.keywords || []).join(" ")}`.toLowerCase();
+      if (!hay.includes(state.searchQuery)) return;
+    }
+    indices.push(idx);
+  });
+  return indices;
+}
 
-  let summary = `選擇題 ${mcqs.length} 題（${mcqPts} 分）＋ 問答題 ${essays.length} 題（${essayPts} 分）＝ 總分 ${totalPts} 分`;
-  if (missingMcqAns > 0) summary += ` ｜ ⚠️ ${missingMcqAns} 題選擇題尚未設定答案`;
-  if (missingEssayKw > 0) summary += ` ｜ ⚠️ ${missingEssayKw} 題問答題尚未設定關鍵字`;
+function computeExpectedDrawnStats() {
+  const checkedMcqs = state.questions.filter((q) => q.type === "mcq" && q.selected !== false);
+  const checkedEssays = state.questions.filter((q) => q.type === "essay" && q.selected !== false);
+
+  const reqMcq = Math.max(0, Math.trunc(Number(els.mcqDrawCountInput?.value ?? checkedMcqs.length)));
+  const reqEssay = Math.max(0, Math.trunc(Number(els.essayDrawCountInput?.value ?? checkedEssays.length)));
+
+  const actualMcqDraw = reqMcq > 0 ? Math.min(reqMcq, checkedMcqs.length) : checkedMcqs.length;
+  const actualEssayDraw = reqEssay > 0 ? Math.min(reqEssay, checkedEssays.length) : checkedEssays.length;
+
+  const avgMcqPts =
+    checkedMcqs.length > 0
+      ? checkedMcqs.reduce((acc, q) => acc + Number(q.points || 0), 0) / checkedMcqs.length
+      : 0;
+  const avgEssayPts =
+    checkedEssays.length > 0
+      ? checkedEssays.reduce((acc, q) => acc + Number(q.points || 0), 0) / checkedEssays.length
+      : 0;
+
+  const mcqTotalPts = Math.round(actualMcqDraw * avgMcqPts * 100) / 100;
+  const essayTotalPts = Math.round(actualEssayDraw * avgEssayPts * 100) / 100;
+  const totalPts = Math.round((mcqTotalPts + essayTotalPts) * 100) / 100;
+
+  return {
+    checkedMcqs,
+    checkedEssays,
+    reqMcq,
+    reqEssay,
+    actualMcqDraw,
+    actualEssayDraw,
+    mcqTotalPts,
+    essayTotalPts,
+    totalPts
+  };
+}
+
+function updateQuestionSummary() {
+  const totalMcq = state.questions.filter((q) => q.type === "mcq").length;
+  const totalEssay = state.questions.filter((q) => q.type === "essay").length;
+  const stats = computeExpectedDrawnStats();
+
+  const missingMcqAns = stats.checkedMcqs.filter((q) => !q.correctKey).length;
+  const missingEssayKw = stats.checkedEssays.filter((q) => !q.keywords || q.keywords.length === 0).length;
+
+  let summary =
+    `總題庫 ${state.questions.length} 題（選 ${totalMcq} / 問 ${totalEssay}）｜ ` +
+    `已勾選池：選 ${stats.checkedMcqs.length} 題、問 ${stats.checkedEssays.length} 題 ｜ ` +
+    `每人實考：選 ${stats.actualMcqDraw} 題（${stats.mcqTotalPts} 分）＋ 問 ${stats.actualEssayDraw} 題（${stats.essayTotalPts} 分）＝ 總分 ${stats.totalPts} 分`;
+  if (missingMcqAns > 0) summary += ` ｜ ⚠️ 已勾選中有 ${missingMcqAns} 題選擇題尚未設定答案`;
+  if (missingEssayKw > 0) summary += ` ｜ ⚠️ 已勾選中有 ${missingEssayKw} 題問答題尚未設定關鍵字`;
   els.questionSummaryText.textContent = summary;
+
+  if (els.drawModeStatus) {
+    if (stats.checkedMcqs.length === 0 && stats.checkedEssays.length === 0) {
+      els.drawModeStatus.className = "alert alert-warning";
+      els.drawModeStatus.textContent = "⚠️ 尚未勾選任何題目！請勾選要考的題目再儲存。";
+    } else if (
+      stats.checkedMcqs.length > stats.actualMcqDraw ||
+      stats.checkedEssays.length > stats.actualEssayDraw
+    ) {
+      els.drawModeStatus.className = "alert alert-success";
+      const parts = [];
+      if (stats.checkedMcqs.length > stats.actualMcqDraw) {
+        parts.push(`選擇題從 ${stats.checkedMcqs.length} 題中隨機抽 ${stats.actualMcqDraw} 題`);
+      } else if (stats.actualMcqDraw > 0) {
+        parts.push(`選擇題考全部已勾選 ${stats.actualMcqDraw} 題`);
+      }
+      if (stats.checkedEssays.length > stats.actualEssayDraw) {
+        parts.push(`問答題從 ${stats.checkedEssays.length} 題中隨機抽 ${stats.actualEssayDraw} 題`);
+      } else if (stats.actualEssayDraw > 0) {
+        parts.push(`問答題考全部已勾選 ${stats.actualEssayDraw} 題`);
+      }
+      els.drawModeStatus.textContent = `🎲 已啟用「每人隨機不同題目」：${parts.join("；")}（每人共 ${stats.actualMcqDraw + stats.actualEssayDraw} 題，滿分 ${stats.totalPts} 分）`;
+    } else if (
+      (stats.reqMcq > 0 && stats.checkedMcqs.length < stats.reqMcq) ||
+      (stats.reqEssay > 0 && stats.checkedEssays.length < stats.reqEssay)
+    ) {
+      els.drawModeStatus.className = "alert alert-warning";
+      els.drawModeStatus.textContent = `⚠️ 已勾選題數少於設定的出題數，實際將考全部已勾選的 ${stats.actualMcqDraw} 題選擇題 ＋ ${stats.actualEssayDraw} 題問答題。`;
+    } else {
+      els.drawModeStatus.className = "alert alert-info";
+      els.drawModeStatus.textContent = `📋 固定題組模式：全班皆考這 ${stats.actualMcqDraw} 題選擇題 ＋ ${stats.actualEssayDraw} 題問答題（滿分 ${stats.totalPts} 分）。若想讓每人題目隨機不同，請多勾選幾題！`;
+    }
+  }
+
+  if (els.btnToggleCompact) {
+    els.btnToggleCompact.textContent = state.compactMode ? "📝 切換完整展開編輯" : "📋 精簡勾選清單";
+  }
+}
+
+function renderSingleFullQuestionCard(q, idx) {
+  const isMcq = q.type === "mcq";
+  const isChecked = q.selected !== false;
+  const missingAns = isChecked && (isMcq ? !q.correctKey : !q.keywords || q.keywords.length === 0);
+
+  let specificHtml = "";
+  if (isMcq) {
+    const optsHtml = (q.options || [])
+      .map(
+        (opt, oIdx) => `
+        <div style="display:flex; gap:8px; align-items:center; margin-bottom:6px;">
+          <strong style="width:28px; color:var(--primary);">(${escapeHtml(opt.key)})</strong>
+          <input class="input q-opt-text" type="text" data-qidx="${idx}" data-oidx="${oIdx}" value="${escapeHtml(opt.text)}" placeholder="選項 ${escapeHtml(opt.key)} 內容" />
+        </div>
+      `
+      )
+      .join("");
+
+    const answerOptions = (q.options || [])
+      .map(
+        (opt) =>
+          `<option value="${escapeHtml(opt.key)}" ${q.correctKey === opt.key ? "selected" : ""}>(${escapeHtml(opt.key)})</option>`
+      )
+      .join("");
+
+    specificHtml = `
+      <div style="margin:10px 0;">${optsHtml}</div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <label class="form-label" style="margin:0;">正確答案：</label>
+        <select class="select q-correct-key" data-qidx="${idx}" style="width:130px;">
+          <option value="">-- 請選擇 --</option>
+          ${answerOptions}
+        </select>
+        ${!q.correctKey ? `<span class="badge badge-danger">請設定正確答案</span>` : ""}
+      </div>
+    `;
+  } else {
+    const kwText = (q.keywords || []).join("\n");
+    specificHtml = `
+      <div class="form-group" style="margin-top:10px;">
+        <label class="form-label">評分關鍵字（每行一組；同義詞可用 <code>/</code> 分隔，例如：<code>高血壓/血壓升高/HTN</code>）</label>
+        <textarea class="textarea q-keywords" rows="4" data-qidx="${idx}" placeholder="關鍵字 1&#10;關鍵字 2/同義詞&#10;關鍵字 3">${escapeHtml(kwText)}</textarea>
+        <div class="form-hint">計分方式：依命中關鍵字比例自動計分（例如設 3 組、命中 2 組即得 2/3 配分）。</div>
+      </div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <label class="form-label" style="margin:0;">小數進位：</label>
+        <select class="select q-rounding" data-qidx="${idx}" style="width:210px;">
+          <option value="round1" ${(q.rounding || "round1") === "round1" ? "selected" : ""}>四捨五入至小數第 1 位（預設）</option>
+          <option value="round0" ${q.rounding === "round0" ? "selected" : ""}>四捨五入至整數</option>
+          <option value="round2" ${q.rounding === "round2" ? "selected" : ""}>四捨五入至小數第 2 位</option>
+        </select>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="q-editor-card ${missingAns ? "missing-answer" : ""} ${!isChecked ? "is-unchecked" : ""}">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+        <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer;">
+          <input type="checkbox" class="q-select-checkbox" data-qidx="${idx}" ${isChecked ? "checked" : ""} />
+          <strong>第 ${idx + 1} 題</strong>
+          <span class="badge ${isMcq ? "badge-info" : "badge-warning"}">${isMcq ? "選擇題" : "問答題"}</span>
+          ${isChecked ? `<span class="badge badge-success">已納入考題池</span>` : `<span class="badge badge-neutral">未勾選</span>`}
+        </label>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <label style="font-size:0.85rem; font-weight:600;">配分：</label>
+          <input class="input q-points" type="number" step="0.5" min="0" style="width:84px; padding:5px 8px;" data-qidx="${idx}" value="${q.points}" />
+          ${state.compactMode ? `<button type="button" class="btn btn-secondary btn-sm btn-toggle-expand" data-qid="${escapeHtml(q.id)}">收合</button>` : ""}
+          <button type="button" class="btn btn-danger btn-sm btn-del-q" data-qidx="${idx}">刪除</button>
+        </div>
+      </div>
+      <div class="form-group" style="margin-bottom:8px;">
+        <textarea class="textarea q-stem" rows="2" style="min-height:66px;" data-qidx="${idx}" placeholder="請輸入題幹...">${escapeHtml(q.stem)}</textarea>
+      </div>
+      ${specificHtml}
+    </div>
+  `;
 }
 
 function renderQuestionsEditor() {
@@ -946,82 +1344,68 @@ function renderQuestionsEditor() {
     return;
   }
 
-  els.questionsEditorList.innerHTML = state.questions
-    .map((q, idx) => {
+  const visibleIndices = getFilteredQuestionIndices();
+  if (visibleIndices.length === 0) {
+    els.questionsEditorList.innerHTML = `
+      <div class="alert alert-warning">
+        目前的篩選條件或搜尋關鍵字沒有符合的題目，請切換回「顯示：全部題目」。
+      </div>
+    `;
+    return;
+  }
+
+  els.questionsEditorList.innerHTML = visibleIndices
+    .map((idx) => {
+      const q = state.questions[idx];
       const isMcq = q.type === "mcq";
-      const missingAns = isMcq ? !q.correctKey : !q.keywords || q.keywords.length === 0;
+      const isChecked = q.selected !== false;
+      const missingAns = isChecked && (isMcq ? !q.correctKey : !q.keywords || q.keywords.length === 0);
 
-      let specificHtml = "";
-      if (isMcq) {
-        const optsHtml = (q.options || [])
-          .map(
-            (opt, oIdx) => `
-            <div style="display:flex; gap:8px; align-items:center; margin-bottom:6px;">
-              <strong style="width:28px; color:var(--primary);">(${escapeHtml(opt.key)})</strong>
-              <input class="input q-opt-text" type="text" data-qidx="${idx}" data-oidx="${oIdx}" value="${escapeHtml(opt.text)}" placeholder="選項 ${escapeHtml(opt.key)} 內容" />
-            </div>
-          `
-          )
-          .join("");
+      if (state.compactMode && !state.expandedQuestionIds.has(q.id)) {
+        const ansLabel = isMcq
+          ? q.correctKey
+            ? `<span class="badge badge-success">答:${escapeHtml(q.correctKey)}</span>`
+            : `<span class="badge badge-danger">未設答案</span>`
+          : `<span class="badge badge-neutral">關鍵字 ${(q.keywords || []).length} 組</span>`;
 
-        const answerOptions = (q.options || [])
-          .map(
-            (opt) =>
-              `<option value="${escapeHtml(opt.key)}" ${q.correctKey === opt.key ? "selected" : ""}>(${escapeHtml(opt.key)})</option>`
-          )
-          .join("");
-
-        specificHtml = `
-          <div style="margin:10px 0;">${optsHtml}</div>
-          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <label class="form-label" style="margin:0;">正確答案：</label>
-            <select class="select q-correct-key" data-qidx="${idx}" style="width:130px;">
-              <option value="">-- 請選擇 --</option>
-              ${answerOptions}
-            </select>
-            ${!q.correctKey ? `<span class="badge badge-danger">請設定正確答案</span>` : ""}
-          </div>
-        `;
-      } else {
-        const kwText = (q.keywords || []).join("\n");
-        specificHtml = `
-          <div class="form-group" style="margin-top:10px;">
-            <label class="form-label">評分關鍵字（每行一組；同義詞可用 <code>/</code> 分隔，例如：<code>高血壓/血壓升高/HTN</code>）</label>
-            <textarea class="textarea q-keywords" rows="4" data-qidx="${idx}" placeholder="關鍵字 1&#10;關鍵字 2/同義詞&#10;關鍵字 3">${escapeHtml(kwText)}</textarea>
-            <div class="form-hint">計分方式：依命中關鍵字比例自動計分（例如設 3 組、命中 2 組即得 2/3 配分）。</div>
-          </div>
-          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <label class="form-label" style="margin:0;">小數進位：</label>
-            <select class="select q-rounding" data-qidx="${idx}" style="width:210px;">
-              <option value="round1" ${(q.rounding || "round1") === "round1" ? "selected" : ""}>四捨五入至小數第 1 位（預設）</option>
-              <option value="round0" ${q.rounding === "round0" ? "selected" : ""}>四捨五入至整數</option>
-              <option value="round2" ${q.rounding === "round2" ? "selected" : ""}>四捨五入至小數第 2 位</option>
-            </select>
+        return `
+          <div class="q-compact-row ${isChecked ? "is-checked" : ""} ${missingAns ? "missing-answer" : ""}">
+            <input type="checkbox" class="q-select-checkbox" data-qidx="${idx}" ${isChecked ? "checked" : ""} title="勾選納入考題池" />
+            <strong style="min-width:52px; font-size:0.86rem;">#${idx + 1}</strong>
+            <span class="badge ${isMcq ? "badge-info" : "badge-warning"}">${isMcq ? "選" : "問"} ${q.points}分</span>
+            <div class="q-compact-stem" title="${escapeHtml(q.stem)}">${escapeHtml(q.stem || "（尚未輸入題幹）")}</div>
+            ${ansLabel}
+            <button type="button" class="btn btn-secondary btn-sm btn-toggle-expand" data-qid="${escapeHtml(q.id)}">編輯</button>
           </div>
         `;
       }
 
-      return `
-        <div class="q-editor-card ${missingAns ? "missing-answer" : ""}">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
-            <div>
-              <strong>第 ${idx + 1} 題</strong>
-              <span class="badge ${isMcq ? "badge-info" : "badge-warning"}">${isMcq ? "選擇題" : "問答題"}</span>
-            </div>
-            <div style="display:flex; align-items:center; gap:8px;">
-              <label style="font-size:0.85rem; font-weight:600;">配分：</label>
-              <input class="input q-points" type="number" step="0.5" min="0" style="width:84px; padding:5px 8px;" data-qidx="${idx}" value="${q.points}" />
-              <button type="button" class="btn btn-danger btn-sm btn-del-q" data-qidx="${idx}">刪除</button>
-            </div>
-          </div>
-          <div class="form-group" style="margin-bottom:8px;">
-            <textarea class="textarea q-stem" rows="2" style="min-height:66px;" data-qidx="${idx}" placeholder="請輸入題幹...">${escapeHtml(q.stem)}</textarea>
-          </div>
-          ${specificHtml}
-        </div>
-      `;
+      return renderSingleFullQuestionCard(q, idx);
     })
     .join("");
+
+  // 勾選納入考題池
+  els.questionsEditorList.querySelectorAll(".q-select-checkbox").forEach((cb) => {
+    cb.addEventListener("change", (e) => {
+      const qIdx = Number(e.target.dataset.qidx);
+      state.questions[qIdx].selected = e.target.checked;
+      saveFullBankToLocalCache();
+      renderQuestionsEditor();
+    });
+  });
+
+  // 精簡模式展開 / 收合單題
+  els.questionsEditorList.querySelectorAll(".btn-toggle-expand").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      const qId = e.target.dataset.qid;
+      if (state.expandedQuestionIds.has(qId)) {
+        state.expandedQuestionIds.delete(qId);
+      } else {
+        state.expandedQuestionIds.add(qId);
+      }
+      renderQuestionsEditor();
+    });
+  });
 
   // 雙向綁定編輯欄位
   els.questionsEditorList.querySelectorAll(".q-stem").forEach((el) => {
@@ -1074,6 +1458,7 @@ function renderQuestionsEditor() {
     el.addEventListener("click", (e) => {
       const qIdx = Number(e.target.dataset.qidx);
       state.questions.splice(qIdx, 1);
+      saveFullBankToLocalCache();
       renderQuestionsEditor();
     });
   });
@@ -1085,27 +1470,29 @@ async function saveQuestionsToCloud() {
     return;
   }
 
-  // 檢查是否有漏填答案
-  const missingMcq = state.questions.findIndex((q) => q.type === "mcq" && !q.correctKey);
+  const selectedQuestions = state.questions.filter((q) => q.selected !== false);
+  if (selectedQuestions.length === 0) {
+    alert("您目前沒有勾選任何要考的題目！請至少勾選 1 題再儲存。");
+    return;
+  }
+
+  // 檢查已勾選題目是否有漏填答案
+  const missingMcq = selectedQuestions.findIndex((q) => q.type === "mcq" && !q.correctKey);
   if (missingMcq >= 0) {
-    if (!confirm(`第 ${missingMcq + 1} 題選擇題尚未選擇正確答案，確定仍要儲存嗎？`)) {
+    if (!confirm(`已勾選題目中有一題選擇題尚未選擇正確答案，確定仍要儲存嗎？`)) {
       return;
     }
   }
 
+  const stats = computeExpectedDrawnStats();
   const publicQuestions = [];
   const secretItems = {};
-  let mcqCount = 0;
-  let essayCount = 0;
-  let totalPoints = 0;
 
-  state.questions.forEach((q, idx) => {
+  selectedQuestions.forEach((q, idx) => {
     const qId = q.id || `q_${idx + 1}`;
     const pts = Number(q.points || 0);
-    totalPoints += pts;
 
     if (q.type === "mcq") {
-      mcqCount += 1;
       publicQuestions.push({
         id: qId,
         order: idx + 1,
@@ -1120,7 +1507,6 @@ async function saveQuestionsToCloud() {
         points: pts
       };
     } else {
-      essayCount += 1;
       publicQuestions.push({
         id: qId,
         order: idx + 1,
@@ -1137,19 +1523,21 @@ async function saveQuestionsToCloud() {
     }
   });
 
+  saveFullBankToLocalCache();
+
   try {
     const batch = writeBatch(state.db);
-    // 1. 學生可見考卷（嚴格不含答案與關鍵字）
+    // 1. 學生可見考卷（只包含已勾選題池，且嚴格不含答案與關鍵字）
     batch.set(doc(state.db, ...COLLECTIONS.PUBLIC_PAPER_DOC), {
       questions: publicQuestions,
       updatedAt: serverTimestamp()
     });
-    // 2. 老師專屬秘密答案與關鍵字表
+    // 2. 老師專屬秘密答案與關鍵字表（對應已勾選題池）
     batch.set(doc(state.db, ...COLLECTIONS.SECRET_KEY_DOC), {
       items: secretItems,
       updatedAt: serverTimestamp()
     });
-    // 3. 更新考試基本資訊
+    // 3. 更新考試基本資訊（mcqCount / essayCount / questionCount 代表每位考生實際抽考題數）
     batch.set(
       doc(state.db, ...COLLECTIONS.EXAM_DOC),
       {
@@ -1159,18 +1547,54 @@ async function saveQuestionsToCloud() {
         shuffleQuestions: els.optShuffleQuestions.checked,
         shuffleOptions: els.optShuffleOptions.checked,
         singleQuestionMode: els.optSingleMode.checked,
-        questionCount: publicQuestions.length,
-        mcqCount,
-        essayCount,
-        totalPoints: Math.round(totalPoints * 100) / 100,
+        questionCount: stats.actualMcqDraw + stats.actualEssayDraw,
+        mcqCount: stats.actualMcqDraw,
+        essayCount: stats.actualEssayDraw,
+        totalPoints: stats.totalPts,
         updatedAt: serverTimestamp()
       },
       { merge: true }
     );
 
     await batch.commit();
+    state.publicPaperQuestions = publicQuestions;
     state.answerKey = { items: secretItems };
-    showToast(`💾 考卷已安全儲存至雲端！（共 ${publicQuestions.length} 題，總分 ${totalPoints} 分；答案已獨立加密鎖定）`);
+
+    // 4. 額外同步老師的完整題庫（含未勾選題目）至 exam_secret/question_bank
+    try {
+      await setDoc(doc(state.db, ...COLLECTIONS.QUESTION_BANK_DOC), {
+        questions: state.questions.map((q, idx) => ({
+          id: q.id || `q_${idx + 1}`,
+          order: idx + 1,
+          type: q.type,
+          selected: q.selected !== false,
+          stem: q.stem || "",
+          points: Number(q.points || 0),
+          ...(q.type === "mcq"
+            ? {
+                options: (q.options || []).map((o) => ({ key: o.key, text: o.text || "" })),
+                correctKey: q.correctKey || ""
+              }
+            : {
+                keywords: q.keywords || [],
+                rounding: q.rounding || "round1"
+              })
+        })),
+        mcqDrawCount: stats.actualMcqDraw,
+        essayDrawCount: stats.actualEssayDraw,
+        updatedAt: serverTimestamp()
+      });
+    } catch (bankErr) {
+      console.warn("完整題庫雲端備份跳過（已安全備份在本機瀏覽器）：", bankErr);
+    }
+
+    const isRandomPool =
+      stats.checkedMcqs.length > stats.actualMcqDraw || stats.checkedEssays.length > stats.actualEssayDraw;
+    showToast(
+      isRandomPool
+        ? `💾 已儲存！已勾選題池 ${publicQuestions.length} 題 → 每位考生隨機抽考 ${stats.actualMcqDraw} 題選擇＋${stats.actualEssayDraw} 題問答（滿分 ${stats.totalPts} 分）！`
+        : `💾 考卷已安全儲存至雲端！（已勾選 ${stats.actualMcqDraw} 題選擇＋${stats.actualEssayDraw} 題問答，總分 ${stats.totalPts} 分）`
+    );
   } catch (err) {
     console.error("儲存考卷失敗：", err);
     showToast(`儲存失敗：${err.message}`, "danger");
@@ -1262,10 +1686,11 @@ function renderGradesTable() {
             ? `<span class="badge badge-success">0 次</span>`
             : "--";
 
+      const assignedIds = sub ? getAssignedQuestionIdsForStudent(student.id) : null;
       const displayGrade =
         grade ||
         (sub && state.answerKey && Object.keys(state.answerKey.items || {}).length > 0
-          ? gradeFullSubmission(sub, state.answerKey, {})
+          ? gradeFullSubmission(sub, state.answerKey, {}, assignedIds)
           : null);
       const isProvisional = Boolean(sub && sub.status !== "submitted" && displayGrade);
 
@@ -1321,14 +1746,18 @@ function openStudentDetailModal(studentId) {
   const grade = state.grades[studentId];
   if (!sub) return;
 
-  // 若還沒產生 grade，先用前端即時算一份預覽
+  const assignedQuestions = getAssignedQuestionsForStudent(studentId);
+  const assignedIds = assignedQuestions.length > 0 ? assignedQuestions.map((q) => q.id) : null;
+  const answerKeyItems = state.answerKey?.items || {};
+
+  // 若還沒產生 grade，先用前端即時算一份預覽（僅針對該生實際抽到的題目）
   const computed =
     grade ||
-    (state.answerKey ? gradeFullSubmission(sub, state.answerKey, {}) : { breakdown: {}, totalScore: 0, totalMax: 0 });
+    (state.answerKey ? gradeFullSubmission(sub, state.answerKey, {}, assignedIds) : { breakdown: {}, totalScore: 0, totalMax: 0 });
   const manualOverrides = grade?.manualOverrides || {};
 
   els.detailModalTitle.textContent = `${studentId} ${sub.studentName || ""} — 作答明細與批改複核`;
-  els.detailModalSubtitle.textContent = `目前總分：${computed.totalScore} / ${computed.totalMax} ｜ 狀態：${sub.status === "submitted" ? "已交卷" : "作答中"}`;
+  els.detailModalSubtitle.textContent = `目前總分：${computed.totalScore} / ${computed.totalMax} ｜ 狀態：${sub.status === "submitted" ? "已交卷" : "作答中"} ｜ 實考題數：${assignedQuestions.length} 題`;
 
   // 1. 離頁異常時間軸
   const blurEvents = Array.isArray(sub.blurEvents) ? sub.blurEvents : [];
@@ -1351,8 +1780,9 @@ function openStudentDetailModal(studentId) {
     blurSectionHtml = `<div class="alert alert-success">✅ 無任何離開考試畫面之異常紀錄。</div>`;
   }
 
-  // 2. 問答題關鍵字批改區（放最上面方便老師複核）
-  const essays = state.questions.filter((q) => q.type === "essay");
+  // 2. 問答題關鍵字批改區（僅顯示該生抽到的問答題，放最上面方便老師複核）
+  const detailSource = assignedQuestions.length > 0 ? assignedQuestions : state.questions;
+  const essays = detailSource.filter((q) => q.type === "essay");
   const essayHtml = essays
     .map((q, idx) => {
       const b = computed.breakdown?.[q.id] || {};
@@ -1384,19 +1814,20 @@ function openStudentDetailModal(studentId) {
     })
     .join("");
 
-  // 3. 選擇題對錯簡表
-  const mcqs = state.questions.filter((q) => q.type === "mcq");
+  // 3. 選擇題對錯簡表（僅顯示該生抽到的選擇題）
+  const mcqs = detailSource.filter((q) => q.type === "mcq");
   const mcqRows = mcqs
     .map((q, idx) => {
       const b = computed.breakdown?.[q.id] || {};
       const chosen = sub.answers?.[q.id] || "未答";
+      const correctAns = answerKeyItems[q.id]?.correctKey || q.correctKey || "--";
       const ok = b.isCorrect;
       return `
         <tr>
           <td>第 ${idx + 1} 題</td>
           <td style="max-width:340px;">${escapeHtml((q.stem || "").slice(0, 60))}${(q.stem || "").length > 60 ? "..." : ""}</td>
           <td>${escapeHtml(chosen)}</td>
-          <td>${escapeHtml(q.correctKey || "--")}</td>
+          <td>${escapeHtml(correctAns)}</td>
           <td>${ok ? `<span class="badge badge-success">+${b.finalScore ?? q.points}</span>` : `<span class="badge badge-danger">0</span>`}</td>
         </tr>
       `;

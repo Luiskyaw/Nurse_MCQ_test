@@ -16,22 +16,30 @@ rules_version = '2';
 //   - singleQuestionMode: bool (optional)
 //   - startedAt: timestamp | null (optional)
 //   - endsAt: timestamp | null (optional)
-//   - questionCount: int (optional, 0..200)
-//   - mcqCount: int (optional, 0..200)
-//   - essayCount: int (optional, 0..200)
+//   - questionCount: int (optional, 0..500)
+//   - mcqCount: int (optional, 0..500)
+//   - essayCount: int (optional, 0..500)
 //   - totalPoints: number (optional, 0..10000)
 //   - roster: list (optional, max 500 entries of { id, name })
 //
 // Collection: exam_public
 // Document ID: paper (singleton document; all other IDs denied)
 // Fields:
-//   - questions: list (required, max 200 items; strictly NO answers/keywords)
+//   - questions: list (required, max 500 items; strictly NO answers/keywords)
 //   - updatedAt: timestamp (required)
 //
 // Collection: exam_secret
 // Document ID: answer_key (singleton document; teacher ONLY)
 // Fields:
-//   - items: map (required, max 200 entries of answer keys & essay keywords)
+//   - items: map (required, max 500 entries of answer keys & essay keywords)
+//   - updatedAt: timestamp (required)
+//
+// Collection: exam_secret
+// Document ID: question_bank (singleton document; teacher ONLY)
+// Fields:
+//   - questions: list (required, max 500 full questions incl. unchecked & answers)
+//   - mcqDrawCount: int (required, 0..500)
+//   - essayDrawCount: int (required, 0..500)
 //   - updatedAt: timestamp (required)
 //
 // Collection: grades
@@ -48,8 +56,8 @@ rules_version = '2';
 //   - essayMax: number (required, >= 0)
 //   - totalScore: number (required, >= 0)
 //   - totalMax: number (required, >= 0)
-//   - breakdown: map (required, max 200 entries)
-//   - manualOverrides: map (required, max 200 entries)
+//   - breakdown: map (required, max 500 entries)
+//   - manualOverrides: map (required, max 500 entries)
 //   - gradedSubmissionMs: number (required, >= 0)
 //   - gradedAt: timestamp (required)
 //
@@ -193,9 +201,9 @@ service cloud.firestore {
         (!('singleQuestionMode' in data) || data.singleQuestionMode is bool) &&
         (!('startedAt' in data) || data.startedAt == null || data.startedAt is timestamp) &&
         (!('endsAt' in data) || data.endsAt == null || data.endsAt is timestamp) &&
-        (!('questionCount' in data) || (data.questionCount is int && data.questionCount >= 0 && data.questionCount <= 200)) &&
-        (!('mcqCount' in data) || (data.mcqCount is int && data.mcqCount >= 0 && data.mcqCount <= 200)) &&
-        (!('essayCount' in data) || (data.essayCount is int && data.essayCount >= 0 && data.essayCount <= 200)) &&
+        (!('questionCount' in data) || (data.questionCount is int && data.questionCount >= 0 && data.questionCount <= 500)) &&
+        (!('mcqCount' in data) || (data.mcqCount is int && data.mcqCount >= 0 && data.mcqCount <= 500)) &&
+        (!('essayCount' in data) || (data.essayCount is int && data.essayCount >= 0 && data.essayCount <= 500)) &&
         (!('totalPoints' in data) || (data.totalPoints is number && data.totalPoints >= 0 && data.totalPoints <= 10000)) &&
         (!('roster' in data) || (data.roster is list && data.roster.size() <= 500));
     }
@@ -204,7 +212,7 @@ service cloud.firestore {
       return hasOnlyAllowedFields(['questions', 'updatedAt']) &&
         hasRequiredFields(['questions', 'updatedAt']) &&
         data.questions is list &&
-        data.questions.size() <= 200 &&
+        data.questions.size() <= 500 &&
         data.updatedAt is timestamp;
     }
 
@@ -212,7 +220,21 @@ service cloud.firestore {
       return hasOnlyAllowedFields(['items', 'updatedAt']) &&
         hasRequiredFields(['items', 'updatedAt']) &&
         data.items is map &&
-        data.items.size() <= 200 &&
+        data.items.size() <= 500 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidQuestionBank(data) {
+      return hasOnlyAllowedFields(['questions', 'mcqDrawCount', 'essayDrawCount', 'updatedAt']) &&
+        hasRequiredFields(['questions', 'mcqDrawCount', 'essayDrawCount', 'updatedAt']) &&
+        data.questions is list &&
+        data.questions.size() <= 500 &&
+        data.mcqDrawCount is int &&
+        data.mcqDrawCount >= 0 &&
+        data.mcqDrawCount <= 500 &&
+        data.essayDrawCount is int &&
+        data.essayDrawCount >= 0 &&
+        data.essayDrawCount <= 500 &&
         data.updatedAt is timestamp;
     }
 
@@ -266,8 +288,8 @@ service cloud.firestore {
         data.essayMax is number && data.essayMax >= 0 &&
         data.totalScore is number && data.totalScore >= 0 &&
         data.totalMax is number && data.totalMax >= 0 &&
-        data.breakdown is map && data.breakdown.size() <= 200 &&
-        data.manualOverrides is map && data.manualOverrides.size() <= 200 &&
+        data.breakdown is map && data.breakdown.size() <= 500 &&
+        data.manualOverrides is map && data.manualOverrides.size() <= 500 &&
         data.gradedSubmissionMs is number && data.gradedSubmissionMs >= 0 &&
         data.gradedAt is timestamp;
     }
@@ -427,11 +449,17 @@ service cloud.firestore {
     }
 
     // 3. Secret answer key & essay grading keywords (Teacher ONLY)
-    // All other docs under /exam_secret are denied by the root default-deny rule.
+    // All other docs under /exam_secret (except question_bank below) are denied by root default-deny.
     match /exam_secret/answer_key {
       allow read: if isTeacher();
       allow create, update: if isTeacher() && isValidAnswerKey(request.resource.data);
       allow delete: if isTeacher();
+    }
+
+    // 3b. Full teacher question bank including unchecked pool items (Teacher ONLY)
+    match /exam_secret/question_bank {
+      allow read, delete: if isTeacher();
+      allow create, update: if isTeacher() && isValidQuestionBank(request.resource.data);
     }
 
     // 4. Student grades & manual overrides (Teacher ONLY — students NEVER read scores)

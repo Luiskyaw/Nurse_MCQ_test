@@ -41,6 +41,7 @@ export const COLLECTIONS = {
   EXAM_DOC: ["exams", "current"],
   PUBLIC_PAPER_DOC: ["exam_public", "paper"],
   SECRET_KEY_DOC: ["exam_secret", "answer_key"],
+  QUESTION_BANK_DOC: ["exam_secret", "question_bank"],
   SUBMISSIONS: "submissions",
   GRADES: "grades"
 };

@@ -252,6 +252,12 @@
 
           <div id="ai-import-status" class="alert alert-info hidden"></div>
 
+          <div class="row" style="align-items: center; margin-bottom: 10px;">
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.9rem; cursor:pointer;">
+              <input type="checkbox" id="opt-append-import" /> 附加到現有題庫後方（分批匯入 200 題時可勾選，不覆蓋原本題目）
+            </label>
+          </div>
+
           <div class="row">
             <button type="button" id="btn-run-ai-import" class="btn btn-primary">
               ✨ 開始 AI 自動解析題目與答案
@@ -265,11 +271,11 @@
           </div>
         </div>
 
-        <!-- 題庫預覽與手動微調 -->
+        <!-- 題庫預覽、手動勾選與隨機抽題設定 -->
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">題庫預覽與配分設定</h2>
+              <h2 class="card-title">題庫勾選、隨機抽題與配分設定</h2>
               <p class="card-subtitle" id="question-summary-text">目前尚無題目</p>
             </div>
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -280,6 +286,49 @@
               <input id="json-file-input" type="file" accept=".json" class="hidden" />
               <button type="button" id="btn-save-questions-top" class="btn btn-success btn-sm">💾 儲存考卷至雲端</button>
             </div>
+          </div>
+
+          <!-- 抽題數量設定面板 -->
+          <div class="draw-config-box">
+            <div class="row" style="align-items: flex-end;">
+              <div class="form-group" style="width: 195px; margin-bottom: 0;">
+                <label class="form-label" for="mcq-draw-count">每位考生出幾題「選擇題」</label>
+                <input id="mcq-draw-count" class="input" type="number" min="0" max="200" value="22" />
+              </div>
+              <div class="form-group" style="width: 195px; margin-bottom: 0;">
+                <label class="form-label" for="essay-draw-count">每位考生出幾題「問答題」</label>
+                <input id="essay-draw-count" class="input" type="number" min="0" max="50" value="2" />
+              </div>
+              <div class="col" style="min-width: 240px;">
+                <div id="draw-mode-status" class="alert alert-info" style="margin-bottom: 0; padding: 9px 12px; font-size: 0.86rem;">
+                  請先匯入題目並勾選要納入考題池的題目。
+                </div>
+              </div>
+            </div>
+            <div class="form-hint" style="margin-top: 8px;">
+              💡 <strong>操作說明</strong>：
+              ① 匯入 200 題後，用下方勾選框挑選要考的題目（例如打勾 22 題即固定考這 22 題）；
+              ② 若「打勾題數 ＞ 每位考生出題數」（例如打勾 <strong>33 題</strong>、出題數設 <strong>22 題</strong>），系統會自動為每位考生<strong>隨機抽出不同的 22 題</strong>並精準依個人抽到的題目計分！
+            </div>
+          </div>
+
+          <!-- 大題庫快速篩選與批次勾選工具列 -->
+          <div class="toolbar-row">
+            <select id="q-filter-select" class="select" style="width: 145px; padding: 6px 10px; font-size: 0.86rem;">
+              <option value="all">顯示：全部題目</option>
+              <option value="checked">只看已勾選</option>
+              <option value="unchecked">只看未勾選</option>
+              <option value="mcq">只看選擇題</option>
+              <option value="essay">只看問答題</option>
+            </select>
+            <input id="q-search-input" class="input" type="text" placeholder="搜尋題幹關鍵字..." style="flex: 1 1 160px; padding: 6px 10px; font-size: 0.86rem;" />
+            <button type="button" id="btn-select-all-q" class="btn btn-secondary btn-sm">全選</button>
+            <button type="button" id="btn-unselect-all-q" class="btn btn-secondary btn-sm">全取消</button>
+            <div style="display:inline-flex; align-items:center; gap:4px;">
+              <input id="random-pick-count" class="input" type="number" min="1" max="500" value="33" style="width: 68px; padding: 5px 8px; font-size: 0.84rem;" title="隨機勾選幾題選擇題" />
+              <button type="button" id="btn-random-pick-mcq" class="btn btn-secondary btn-sm">🎲 隨機勾選選擇題</button>
+            </div>
+            <button type="button" id="btn-toggle-compact" class="btn btn-secondary btn-sm">📋 精簡勾選清單</button>
           </div>
 
           <div id="questions-editor-list"></div>

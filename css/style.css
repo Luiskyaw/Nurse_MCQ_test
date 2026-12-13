@@ -672,9 +672,75 @@ table.data-table tr.row-alert {
   background: #fcfcfd;
 }
 
+.q-editor-card.is-unchecked {
+  opacity: 0.62;
+  background: #f8fafc;
+}
+
 .q-editor-card.missing-answer {
   border-color: var(--danger);
   background: #fff5f5;
+}
+
+/* 精簡勾選列（200 題大題庫快速挑題用） */
+.q-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-bottom: 8px;
+  background: #ffffff;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.q-compact-row.is-checked {
+  border-color: var(--primary-border);
+  background: var(--primary-light);
+}
+
+.q-compact-row.missing-answer {
+  border-color: var(--danger-border);
+  background: #fff5f5;
+}
+
+.q-compact-stem {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.92rem;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.q-select-checkbox {
+  width: 19px;
+  height: 19px;
+  accent-color: var(--primary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.draw-config-box {
+  background: var(--primary-light);
+  border: 1px solid var(--primary-border);
+  border-radius: var(--radius-sm);
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.toolbar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
 }
 
 /* Modal 彈窗 */

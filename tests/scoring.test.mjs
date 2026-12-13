@@ -10,6 +10,7 @@ import {
   gradeMcqQuestion,
   gradeFullSubmission,
   seededShuffle,
+  selectQuestionsForStudent,
   parseRosterText
 } from "../js/scoring.js";
 
@@ -114,3 +115,82 @@ test("parseRosterText 支援空白、逗號、Tab、破折號與去重", () => {
   assert.deepEqual(list[2], { id: "N113003", name: "林佳穎" });
   assert.deepEqual(list[3], { id: "N113004", name: "張雅婷" });
 });
+
+test("selectQuestionsForStudent 從 33 題題池為每位學生抽出不同 22 題，且僅批改該生抽到的題目", () => {
+  const pool = [];
+  const items = {};
+  for (let i = 1; i <= 33; i++) {
+    const id = `q_${i}`;
+    pool.push({
+      id,
+      order: i,
+      type: "mcq",
+      stem: `選擇題 ${i}`,
+      options: [
+        { key: "A", text: "選項A" },
+        { key: "B", text: "選項B" },
+        { key: "C", text: "選項C" },
+        { key: "D", text: "選項D" }
+      ],
+      points: 4
+    });
+    items[id] = { type: "mcq", correctKey: "A", points: 4 };
+  }
+  for (let i = 34; i <= 36; i++) {
+    const id = `q_${i}`;
+    pool.push({ id, order: i, type: "essay", stem: `問答題 ${i}`, points: 6 });
+    items[id] = { type: "essay", keywords: ["無菌", "洗手"], points: 6, rounding: "round1" };
+  }
+
+  const s1 = selectQuestionsForStudent(pool, "1152704001", "1796915000", {
+    mcqDrawCount: 22,
+    essayDrawCount: 2,
+    shuffleQuestions: true,
+    shuffleOptions: true
+  });
+  const s1Reload = selectQuestionsForStudent(pool, "1152704001", "1796915000", {
+    mcqDrawCount: 22,
+    essayDrawCount: 2,
+    shuffleQuestions: true,
+    shuffleOptions: true
+  });
+  const s2 = selectQuestionsForStudent(pool, "1152704002", "1796915000", {
+    mcqDrawCount: 22,
+    essayDrawCount: 2,
+    shuffleQuestions: true,
+    shuffleOptions: true
+  });
+
+  // 每人皆抽到 22 選擇 + 2 問答 = 24 題
+  assert.equal(s1.length, 24);
+  assert.equal(s1.filter((q) => q.type === "mcq").length, 22);
+  assert.equal(s1.filter((q) => q.type === "essay").length, 2);
+  assert.equal(s2.length, 24);
+
+  // 同學號重新整理題目完全一致
+  assert.deepEqual(
+    s1.map((q) => q.id),
+    s1Reload.map((q) => q.id)
+  );
+
+  // 不同學號抽到的題組不同
+  assert.notDeepEqual(
+    s1.map((q) => q.id).sort(),
+    s2.map((q) => q.id).sort()
+  );
+
+  // 學生 1 全部答對其抽到的 24 題 -> 滿分應為 100 分（不是 33*4+3*6=150 分！）
+  const answers = {};
+  for (const q of s1) {
+    answers[q.id] = q.type === "mcq" ? "A" : "落實無菌與洗手";
+  }
+  const assignedIds = s1.map((q) => q.id);
+  const grade = gradeFullSubmission({ answers }, { items }, {}, assignedIds);
+  assert.equal(grade.mcqTotalCount, 22);
+  assert.equal(grade.mcqCorrectCount, 22);
+  assert.equal(grade.mcqMax, 88);
+  assert.equal(grade.essayMax, 12);
+  assert.equal(grade.totalMax, 100);
+  assert.equal(grade.totalScore, 100);
+});
+

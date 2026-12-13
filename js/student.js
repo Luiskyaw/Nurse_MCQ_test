@@ -18,7 +18,7 @@ import {
   onSnapshot,
   serverTimestamp
 } from "./firebase-client.js";
-import { seededShuffle } from "./scoring.js";
+import { selectQuestionsForStudent } from "./scoring.js";
 
 const STORAGE_KEY_STUDENT_ID = "nurse_exam_student_id";
 const STORAGE_KEY_ANSWERS_PREFIX = "nurse_exam_answers_";
@@ -421,26 +421,12 @@ async function loadExamPaperAndStart() {
     }
 
     const rawQuestions = Array.isArray(paperSnap.data().questions) ? paperSnap.data().questions : [];
-    const mcqs = rawQuestions.filter((q) => q.type === "mcq");
-    const essays = rawQuestions.filter((q) => q.type === "essay");
-
-    const seed = `${state.studentId}_${state.exam?.startedAt?.seconds || "1"}`;
-    const orderedMcqs = state.exam?.shuffleQuestions ? seededShuffle(mcqs, `${seed}_mcq`) : mcqs;
-    const orderedEssays = state.exam?.shuffleQuestions ? seededShuffle(essays, `${seed}_essay`) : essays;
-
-    state.questions = [...orderedMcqs, ...orderedEssays].map((q, idx) => {
-      if (q.type === "mcq" && state.exam?.shuffleOptions && Array.isArray(q.options)) {
-        return {
-          ...q,
-          displayNumber: idx + 1,
-          displayOptions: seededShuffle(q.options, `${seed}_opt_${q.id}`)
-        };
-      }
-      return {
-        ...q,
-        displayNumber: idx + 1,
-        displayOptions: q.options || []
-      };
+    const seedKey = String(state.exam?.startedAt?.seconds || "1");
+    state.questions = selectQuestionsForStudent(rawQuestions, state.studentId, seedKey, {
+      mcqDrawCount: state.exam?.mcqCount,
+      essayDrawCount: state.exam?.essayCount,
+      shuffleQuestions: state.exam?.shuffleQuestions !== false,
+      shuffleOptions: state.exam?.shuffleOptions !== false
     });
 
     // 恢復 localStorage 備份答案（以最新為主）
